@@ -1778,7 +1778,10 @@ export function deserialize(text) {
     }
     const canonicalOrigin = normalizeOriginObject(s.site.origin ?? s.crs.origin, s.crs.origin);
     const siteEpsg = isValidEPSGCode(s.site.crs) ? normalizeEPSGCode(s.site.crs) : s.crs.epsg;
-    const planSource = { epsg: 'PLAN', origin: [canonicalOrigin.longitude, canonicalOrigin.latitude] };
+    const planSource = {
+      epsg: 'PLAN',
+      origin: [canonicalOrigin.longitude, canonicalOrigin.latitude],
+    };
 
     if (Array.isArray(s.site.features)) {
       for (const feat of s.site.features) {

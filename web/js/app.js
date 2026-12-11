@@ -8852,7 +8852,12 @@ export function loadGISSubsystem(geojson, options = {}) {
 
   hist.push(doc);
   persist();
-  if (options.autoFit !== false && !options.skipFit && !options.targetBounds && !options.fitToBounds) {
+  if (
+    options.autoFit !== false &&
+    !options.skipFit &&
+    !options.targetBounds &&
+    !options.fitToBounds
+  ) {
     fit();
   } else {
     redraw();
