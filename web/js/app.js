@@ -8808,14 +8808,7 @@ export function loadGISSubsystem(geojson, options = {}) {
   const sourceCRS = options.sourceCRS || geojson?.crs?.properties?.name || targetCRS;
 
   const bridge = new GISBridge(doc.site);
-  const resolvedCrs =
-    options.crs ||
-    geojson?.crs?.properties?.name ||
-    $('#gis-crs')?.value ||
-    doc.crs?.epsg ||
-    'EPSG:4326';
   doc.site = bridge.importGeoJSON(geojson, {
-    crs: resolvedCrs,
     ...options,
     crs: targetCRS,
     sourceCRS,
