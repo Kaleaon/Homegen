@@ -6900,8 +6900,18 @@ export function fit() {
     }
   }
 
-  if (doc.site && Array.isArray(doc.site.layers)) {
-    for (const layer of doc.site.layers) {
+  if (doc.site) {
+    for (const feat of doc.site.features || []) {
+      for (const pt of feat.points || []) {
+        if (pt && Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
+          x0 = Math.min(x0, pt.x);
+          y0 = Math.min(y0, pt.y);
+          x1 = Math.max(x1, pt.x);
+          y1 = Math.max(y1, pt.y);
+        }
+      }
+    }
+    for (const layer of doc.site.layers || []) {
       if (!layer) continue;
       const b =
         layer.bounds &&
@@ -7471,8 +7481,10 @@ $('#save-zip')?.addEventListener('click', async () => {
   }
 });
 export function exportGeoJSON(state, targetEPSG = 'EPSG:4326') {
-  const sourceCRS = state?.crs || M.defaultCRS();
+  const docCRS = state?.crs || M.defaultCRS();
+  const planSourceCRS = { ...docCRS, epsg: 'PLAN' };
   const targetCRS = M.isValidEPSGCode(targetEPSG) ? M.normalizeEPSGCode(targetEPSG) : targetEPSG;
+  const targetEPSGName = typeof targetCRS === 'string' ? targetCRS : targetCRS.epsg || 'EPSG:4326';
   const features = [];
 
   for (const room of state?.rooms || []) {
@@ -7484,7 +7496,7 @@ export function exportGeoJSON(state, targetEPSG = 'EPSG:4326') {
       [room.x, room.y],
     ];
 
-    const cornersTarget = reproject(cornersPlan, sourceCRS, targetCRS);
+    const cornersTarget = reproject(cornersPlan, planSourceCRS, targetCRS);
 
     features.push({
       type: 'Feature',
@@ -7507,7 +7519,7 @@ export function exportGeoJSON(state, targetEPSG = 'EPSG:4326') {
 
     for (const item of room.items || []) {
       const itemPlan = [room.x + item.x, room.y + item.y];
-      const itemTarget = reproject(itemPlan, sourceCRS, targetCRS);
+      const itemTarget = reproject(itemPlan, planSourceCRS, targetCRS);
       features.push({
         type: 'Feature',
         id: item.id,
@@ -7525,13 +7537,33 @@ export function exportGeoJSON(state, targetEPSG = 'EPSG:4326') {
     }
   }
 
+  if (state?.site && Array.isArray(state.site.features) && state.site.features.length > 0) {
+    const siteSourceCRS = state.site.crs || docCRS.epsg || 'EPSG:4326';
+    const canonicalSite = M.buildCanonicalSiteGeoJSON(state.site.features, siteSourceCRS);
+    for (const siteFeat of canonicalSite.features) {
+      const reprojGeom =
+        siteSourceCRS === targetEPSGName
+          ? siteFeat.geometry
+          : reproject(siteFeat.geometry, siteSourceCRS, targetCRS);
+      features.push({
+        type: 'Feature',
+        id: siteFeat.id,
+        geometry: reprojGeom,
+        properties: {
+          ...siteFeat.properties,
+          siteFeature: true,
+        },
+      });
+    }
+  }
+
   return {
     type: 'FeatureCollection',
     name: state?.name || 'Homegen Floorplan',
     crs: {
       type: 'name',
       properties: {
-        name: typeof targetCRS === 'string' ? targetCRS : targetCRS.epsg || 'EPSG:4326',
+        name: targetEPSGName,
       },
     },
     features,
@@ -7543,7 +7575,8 @@ export function importGeoJSON(geojsonInput, state, opts = {}) {
   if (!geojson) throw new Error('Invalid GeoJSON content');
 
   const sourceEPSG = opts.sourceEPSG || geojson.crs?.properties?.name || 'EPSG:4326';
-  const targetCRS = state?.crs || M.defaultCRS();
+  const docCRS = state?.crs || M.defaultCRS();
+  const planTargetCRS = { ...docCRS, epsg: 'PLAN' };
 
   let features = [];
   if (geojson.type === 'FeatureCollection') {
@@ -7557,6 +7590,13 @@ export function importGeoJSON(geojsonInput, state, opts = {}) {
   let importedCount = 0;
   for (const feature of features) {
     if (!feature || !feature.geometry) continue;
+    if (
+      feature.properties?.siteFeature ||
+      feature.properties?.layer === 'lot' ||
+      feature.properties?.layer === 'easement'
+    ) {
+      continue;
+    }
     const geom = feature.geometry;
     let rings = [];
 
@@ -7568,7 +7608,7 @@ export function importGeoJSON(geojsonInput, state, opts = {}) {
 
     for (const ring of rings) {
       if (!ring || ring.length < 3) continue;
-      const planPts = reproject(ring, sourceEPSG, targetCRS);
+      const planPts = reproject(ring, sourceEPSG, planTargetCRS);
       const xs = planPts.map((p) => p[0]);
       const ys = planPts.map((p) => p[1]);
       const minX = Math.min(...xs);
@@ -8641,8 +8681,24 @@ if (typeof document !== 'undefined') {
         preserveSetbacks: true,
         skipFit: true,
       });
+    } else if (doc.site && Array.isArray(doc.site.features) && doc.site.features.length > 0) {
+      const prevCRS = doc.site.crs || doc.crs?.epsg || 'EPSG:4326';
+      loadGISSubsystem(
+        {
+          type: 'FeatureCollection',
+          crs: { type: 'name', properties: { name: prevCRS } },
+          features: doc.site.features,
+        },
+        {
+          crs,
+          sourceCRS: prevCRS,
+          origin: doc.site.origin || doc.crs?.origin,
+          preserveSetbacks: true,
+          skipFit: true,
+        }
+      );
     } else {
-      syncDocCRS(crs, doc.site?.origin || doc.crs?.origin);
+      M.syncStateCRS(doc, crs, doc.site?.origin || doc.crs?.origin);
       if (doc.site) {
         doc.site.crs = M.isValidEPSGCode(crs) ? M.normalizeEPSGCode(crs) : crs;
       }
@@ -8733,18 +8789,34 @@ function syncDocCRS(crsCode, originOverride = null) {
 }
 
 export function loadGISSubsystem(geojson, options = {}) {
-  const bridge = new GISBridge(doc.site);
-  const resolvedCrs =
+  const defaultOrigin = M.defaultCRS().origin;
+  const docOrigin = doc.crs?.origin;
+  const hasCustomDocOrigin =
+    Boolean(docOrigin) &&
+    (Math.abs((docOrigin.longitude ?? defaultOrigin.longitude) - defaultOrigin.longitude) > 1e-9 ||
+      Math.abs((docOrigin.latitude ?? defaultOrigin.latitude) - defaultOrigin.latitude) > 1e-9);
+  const anchorOrigin =
+    options.origin ||
+    doc.site?.origin ||
+    (hasCustomDocOrigin || doc.background?.isGeospatial ? docOrigin : null);
+  const targetCRS =
     options.crs ||
-    geojson?.crs?.properties?.name ||
     $('#gis-crs')?.value ||
+    geojson?.crs?.properties?.name ||
     doc.crs?.epsg ||
     'EPSG:4326';
+  const sourceCRS = options.sourceCRS || geojson?.crs?.properties?.name || targetCRS;
+
+  const bridge = new GISBridge(doc.site);
   doc.site = bridge.importGeoJSON(geojson, {
-    crs: resolvedCrs,
     ...options,
+    crs: targetCRS,
+    sourceCRS,
+    ...(anchorOrigin ? { origin: anchorOrigin } : {}),
   });
-  syncDocCRS(doc.site.crs, doc.site.origin);
+
+  M.syncStateCRS(doc, doc.site.crs, doc.site.origin);
+
   const gisCrsSelect = $('#gis-crs');
   if (gisCrsSelect && doc.site?.crs) {
     const opts =
@@ -8755,9 +8827,37 @@ export function loadGISSubsystem(geojson, options = {}) {
       gisCrsSelect.value = doc.site.crs;
     }
   }
+
+  if (doc.background?.worldfileParams && doc.background?.worldfileCRS) {
+    const planCRS = { epsg: 'PLAN', origin: doc.crs.origin };
+    doc.background.affineMatrix = worldfileToAffineMatrix(
+      doc.background.worldfileParams,
+      doc.background.worldfileCRS,
+      planCRS
+    );
+    doc.background.matrixCRS = 'PLAN';
+    doc.background.x = doc.background.affineMatrix[4];
+    doc.background.y = doc.background.affineMatrix[5];
+    doc.background.scale = Math.hypot(
+      doc.background.affineMatrix[0],
+      doc.background.affineMatrix[1]
+    );
+    doc.background.geoBounds = computeGeoBounds(
+      doc.background.affineMatrix,
+      doc.background.width || 1000,
+      doc.background.height || 1000,
+      planCRS
+    );
+  }
+
   hist.push(doc);
   persist();
-  if (!options.skipFit && !options.targetBounds && !options.fitToBounds) {
+  if (
+    options.autoFit !== false &&
+    !options.skipFit &&
+    !options.targetBounds &&
+    !options.fitToBounds
+  ) {
     fit();
   } else {
     redraw();
@@ -9015,6 +9115,14 @@ function openGISDialog() {
         : [];
     if (!opts.length || opts.some((opt) => opt.value === doc.site.crs)) {
       gisCrsSelect.value = doc.site.crs;
+    }
+  } else if (gisCrsSelect && doc.crs?.epsg) {
+    const opts =
+      typeof gisCrsSelect.querySelectorAll === 'function'
+        ? Array.from(gisCrsSelect.querySelectorAll('option'))
+        : [];
+    if (!opts.length || opts.some((opt) => opt.value === doc.crs.epsg)) {
+      gisCrsSelect.value = doc.crs.epsg;
     }
   }
   const gisMapSelect = $('#gis-map-preset');
@@ -9531,7 +9639,8 @@ function applyCalibration(p1, p2, distPx, valStr) {
   } else {
     bg.affineMatrix = [bg.scale, 0, 0, bg.scale, bg.x, bg.y];
   }
-  bg.geoBounds = computeGeoBounds(bg.affineMatrix, bg.width || 1000, bg.height || 1000, 'PLAN');
+  const planCRS = { epsg: 'PLAN', origin: doc.crs?.origin };
+  bg.geoBounds = computeGeoBounds(bg.affineMatrix, bg.width || 1000, bg.height || 1000, planCRS);
 
   hist.push(doc, 'Calibrate Blueprint');
   persist();
@@ -9544,9 +9653,10 @@ function applyCalibration(p1, p2, distPx, valStr) {
 function apply3PointCalibration(srcPts, dstPts) {
   if (!doc.background) return false;
   try {
+    const planCRS = { epsg: 'PLAN', origin: doc.crs?.origin };
     const dstPlanPts = (dstPts || []).map((p) => {
       if (p.crs && p.crs !== 'PLAN') {
-        const re = reproject([p.x, p.y], p.crs, 'PLAN');
+        const re = reproject([p.x, p.y], p.crs, planCRS);
         return { x: re[0], y: re[1] };
       }
       return p;
@@ -9555,10 +9665,11 @@ function apply3PointCalibration(srcPts, dstPts) {
     const matrix = solveAffineTransform(srcPts, dstPlanPts);
     const bg = doc.background;
     bg.affineMatrix = matrix;
+    bg.matrixCRS = 'PLAN';
     bg.x = matrix[4];
     bg.y = matrix[5];
     bg.scale = Math.hypot(matrix[0], matrix[1]);
-    bg.geoBounds = computeGeoBounds(matrix, bg.width || 1000, bg.height || 1000, 'PLAN');
+    bg.geoBounds = computeGeoBounds(matrix, bg.width || 1000, bg.height || 1000, planCRS);
 
     hist.push(doc, 'Calibrate Blueprint (3-Point)');
     persist();
@@ -9621,9 +9732,10 @@ function handleBlueprintImport(file, meta = {}) {
       const parsedWld = parseWorldfile(worldfileRaw);
       let affineMatrix;
       let sourceCRS = meta.crs || meta.sourceCRS || meta.epsg || doc.crs?.epsg || 'EPSG:4326';
+      const planCRS = { epsg: 'PLAN', origin: doc.crs?.origin };
 
       if (parsedWld) {
-        affineMatrix = worldfileToAffineMatrix(parsedWld, sourceCRS, 'PLAN');
+        affineMatrix = worldfileToAffineMatrix(parsedWld, sourceCRS, planCRS);
       } else if (Array.isArray(meta.affineMatrix) && meta.affineMatrix.length >= 6) {
         affineMatrix = meta.affineMatrix.slice(0, 6).map(Number);
       } else {
@@ -9633,7 +9745,7 @@ function handleBlueprintImport(file, meta = {}) {
       const geoBounds =
         meta.geoBounds && typeof meta.geoBounds === 'object'
           ? meta.geoBounds
-          : computeGeoBounds(affineMatrix, w, h, 'PLAN');
+          : computeGeoBounds(affineMatrix, w, h, planCRS);
 
       doc.background = {
         dataUrl: finalDataUrl,
@@ -9641,6 +9753,8 @@ function handleBlueprintImport(file, meta = {}) {
         y: affineMatrix[5],
         scale: Math.hypot(affineMatrix[0], affineMatrix[1]),
         affineMatrix,
+        matrixCRS: 'PLAN',
+        worldfileParams: parsedWld || null,
         geoBounds,
         worldfileCRS: sourceCRS,
         opacity: meta.opacity ?? 0.5,

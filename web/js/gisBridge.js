@@ -330,6 +330,10 @@ function normalizeOriginOption(raw) {
   return null;
 }
 
+function normalizeOriginObject(origin) {
+  return normalizeOriginOption(origin);
+}
+
 /**
  * Coordinate projection converting GeoJSON to plan canvas coordinates (inches).
  * Converts ground coordinates directly to true architectural plan inches (1 m = 39.3700787 in)
@@ -354,19 +358,22 @@ export function projectGeoJSON(geojson, targetBounds = null, options = {}) {
   } else if (geojson.type === 'Feature') {
     rawFeatures = [geojson];
   } else if (
-    geojson.type === 'Polygon' ||
-    geojson.type === 'MultiPolygon' ||
-    geojson.type === 'LineString' ||
-    geojson.type === 'MultiLineString'
+    ['Polygon', 'MultiPolygon', 'LineString', 'MultiLineString', 'Point', 'MultiPoint'].includes(
+      geojson.type
+    )
   ) {
     rawFeatures = [{ type: 'Feature', geometry: geojson, properties: {} }];
   }
 
+  const filterValidCoords = (arr) =>
+    Array.isArray(arr)
+      ? arr.filter(
+          (c) => Array.isArray(c) && c.length >= 2 && Number.isFinite(c[0]) && Number.isFinite(c[1])
+        )
+      : [];
+
   const hasValidRawPolygonRing = (rawRing) => {
-    if (!Array.isArray(rawRing) || rawRing.length < 3) return false;
-    const validCoords = rawRing.filter(
-      (c) => Array.isArray(c) && c.length >= 2 && Number.isFinite(c[0]) && Number.isFinite(c[1])
-    );
+    const validCoords = filterValidCoords(rawRing);
     if (validCoords.length < 3) return false;
     const first = validCoords[0];
     const last = validCoords[validCoords.length - 1];
@@ -397,43 +404,22 @@ export function projectGeoJSON(geojson, targetBounds = null, options = {}) {
         coords.push(geom.coordinates);
       }
     } else if (geom.type === 'LineString' || geom.type === 'MultiPoint') {
-      coords.push(
-        ...geom.coordinates.filter(
-          (c) => Array.isArray(c) && c.length >= 2 && Number.isFinite(c[0]) && Number.isFinite(c[1])
-        )
-      );
+      coords.push(...filterValidCoords(geom.coordinates));
     } else if (geom.type === 'MultiLineString') {
       for (const line of geom.coordinates) {
-        if (Array.isArray(line)) {
-          coords.push(
-            ...line.filter(
-              (c) =>
-                Array.isArray(c) && c.length >= 2 && Number.isFinite(c[0]) && Number.isFinite(c[1])
-            )
-          );
-        }
+        coords.push(...filterValidCoords(line));
       }
     } else if (geom.type === 'Polygon') {
       const outerRing = geom.coordinates[0];
       if (hasValidRawPolygonRing(outerRing)) {
-        coords.push(
-          ...outerRing.filter(
-            (c) =>
-              Array.isArray(c) && c.length >= 2 && Number.isFinite(c[0]) && Number.isFinite(c[1])
-          )
-        );
+        coords.push(...filterValidCoords(outerRing));
       }
     } else if (geom.type === 'MultiPolygon') {
       for (const poly of geom.coordinates) {
         if (!Array.isArray(poly) || poly.length === 0) continue;
         const outerRing = poly[0];
         if (hasValidRawPolygonRing(outerRing)) {
-          coords.push(
-            ...outerRing.filter(
-              (c) =>
-                Array.isArray(c) && c.length >= 2 && Number.isFinite(c[0]) && Number.isFinite(c[1])
-            )
-          );
+          coords.push(...filterValidCoords(outerRing));
         }
       }
     }
@@ -647,17 +633,75 @@ export function projectGeoJSON(geojson, targetBounds = null, options = {}) {
     };
   }
 
-  const transformRings = (rings) =>
-    rings.map((ring) =>
-      Array.isArray(ring)
-        ? ring
-            .filter(
-              (c) =>
-                Array.isArray(c) && c.length >= 2 && Number.isFinite(c[0]) && Number.isFinite(c[1])
-            )
-            .map(transformCoord)
-        : []
-    );
+  const toTargetCRSCoord = (c) => {
+    if (sourceCRS === crs) return [...c];
+    const conv = reproject(c, sourceCRS, crs);
+    return Array.isArray(conv) ? conv : [...c];
+  };
+
+  const ensureClosedRawRing = (coords) => {
+    if (coords.length < 3) return coords;
+    const first = coords[0];
+    const last = coords[coords.length - 1];
+    if (first[0] === last[0] && first[1] === last[1]) return coords;
+    return [...coords, [...first]];
+  };
+
+  const buildPolygonComponent = (rawPolyRings) => {
+    if (!Array.isArray(rawPolyRings) || !hasValidRawPolygonRing(rawPolyRings[0])) return null;
+    const targetRings = [];
+    const projectedRings = [];
+    for (let rIdx = 0; rIdx < rawPolyRings.length; rIdx++) {
+      const validRaw = filterValidCoords(rawPolyRings[rIdx]);
+      if (rIdx === 0 && validRaw.length < 3) return null;
+      if (validRaw.length < 3) continue;
+      const targetCoords = validRaw.map(toTargetCRSCoord);
+      const projPts = validRaw.map((c, idx) => transformCoord(c, targetCoords[idx]));
+      targetRings.push(ensureClosedRawRing(targetCoords));
+      projectedRings.push(projPts);
+    }
+    if (!projectedRings.length || !isValidProjectedRing(projectedRings[0])) return null;
+    return {
+      ring: projectedRings[0],
+      geometry: {
+        type: 'Polygon',
+        coordinates: targetRings,
+      },
+      isClosed: true,
+    };
+  };
+
+  const buildLineComponent = (rawLineCoords) => {
+    const validRaw = filterValidCoords(rawLineCoords);
+    if (validRaw.length < 2) return null;
+    const targetCoords = validRaw.map(toTargetCRSCoord);
+    const projPts = validRaw.map((c, idx) => transformCoord(c, targetCoords[idx]));
+    if (projPts.length < 2) return null;
+    const first = projPts[0];
+    const last = projPts[projPts.length - 1];
+    const isClosed = projPts.length >= 4 && first.x === last.x && first.y === last.y;
+    return {
+      ring: projPts,
+      geometry: {
+        type: 'LineString',
+        coordinates: targetCoords,
+      },
+      isClosed,
+    };
+  };
+
+  const existingSetbackMap = new Map();
+  if (Array.isArray(options.existingSegments)) {
+    for (const seg of options.existingSegments) {
+      if (!seg) continue;
+      if (seg.ringId !== undefined && seg.edgeIndex !== undefined) {
+        existingSetbackMap.set(`${seg.ringId}:${seg.edgeIndex}`, seg);
+      }
+      if (seg.id) {
+        existingSetbackMap.set(`id:${seg.id}`, seg);
+      }
+    }
+  }
 
   const transformedFeatures = [];
   const segments = [];
@@ -670,73 +714,65 @@ export function projectGeoJSON(geojson, targetBounds = null, options = {}) {
     if (!geom || !Array.isArray(geom.coordinates)) continue;
 
     const baseId = feat.id || `feat-${nextFeatId++}`;
+    const parentId = feat.parentId || baseId;
+    const sourceGeometryType = feat.sourceGeometryType || geom.type;
     const isLineGeom = geom.type === 'LineString' || geom.type === 'MultiLineString';
-    const layerKind = isLineGeom
-      ? feat.properties?.layer === 'lot'
-        ? 'lot'
-        : 'easement'
-      : feat.properties?.layer ||
-        feat.properties?.type ||
-        (geom.type.includes('Polygon') ? 'lot' : 'easement');
-    const componentRings = [];
+    const layerKind =
+      feat.layerKind ||
+      (isLineGeom
+        ? feat.properties?.layer === 'lot'
+          ? 'lot'
+          : 'easement'
+        : feat.properties?.layer ||
+          feat.properties?.type ||
+          (geom.type.includes('Polygon') ? 'lot' : 'easement'));
+    const components = [];
 
     if (geom.type === 'Polygon') {
-      const rings = transformRings(geom.coordinates);
-      if (isValidProjectedRing(rings[0])) {
-        componentRings.push(rings[0]);
-      }
+      const comp = buildPolygonComponent(geom.coordinates);
+      if (comp) components.push(comp);
     } else if (geom.type === 'MultiPolygon') {
       for (const polyCoords of geom.coordinates) {
         if (!Array.isArray(polyCoords) || polyCoords.length === 0) continue;
-        const rings = transformRings(polyCoords);
-        if (isValidProjectedRing(rings[0])) {
-          componentRings.push(rings[0]);
-        }
+        const comp = buildPolygonComponent(polyCoords);
+        if (comp) components.push(comp);
       }
     } else if (geom.type === 'LineString') {
-      const linePoints = geom.coordinates
-        .filter(
-          (c) => Array.isArray(c) && c.length >= 2 && Number.isFinite(c[0]) && Number.isFinite(c[1])
-        )
-        .map(transformCoord);
-      if (linePoints.length >= 2) {
-        componentRings.push(linePoints);
-      }
+      const comp = buildLineComponent(geom.coordinates);
+      if (comp) components.push(comp);
     } else if (geom.type === 'MultiLineString') {
       for (const lineCoords of geom.coordinates) {
-        if (!Array.isArray(lineCoords)) continue;
-        const linePoints = lineCoords
-          .filter(
-            (c) =>
-              Array.isArray(c) && c.length >= 2 && Number.isFinite(c[0]) && Number.isFinite(c[1])
-          )
-          .map(transformCoord);
-        if (linePoints.length >= 2) {
-          componentRings.push(linePoints);
-        }
+        if (!Array.isArray(lineCoords) || lineCoords.length === 0) continue;
+        const comp = buildLineComponent(lineCoords);
+        if (comp) components.push(comp);
       }
     }
 
-    const isMultiGeom = geom.type === 'MultiPolygon' || geom.type === 'MultiLineString';
-    for (let idx = 0; idx < componentRings.length; idx++) {
-      const ring = componentRings[idx];
-      const componentId = isMultiGeom ? `${baseId}-${idx}` : baseId;
+    const isDecomposedMulti = geom.type === 'MultiPolygon' || geom.type === 'MultiLineString';
+
+    for (let idx = 0; idx < components.length; idx++) {
+      const { ring, geometry, isClosed } = components[idx];
+      const componentId = isDecomposedMulti ? `${baseId}-${idx}` : baseId;
+      const componentIndex = isDecomposedMulti ? idx : (feat.componentIndex ?? idx);
 
       transformedFeatures.push({
+        type: 'Feature',
         id: componentId,
-        parentId: baseId,
-        componentIndex: idx,
-        properties: feat.properties || {},
+        parentId,
+        componentIndex,
+        sourceGeometryType,
+        properties: feat.properties ? { ...feat.properties } : {},
+        geometry,
         layerKind,
         isLineGeom,
         points: ring,
       });
 
-      if (layerKind === 'lot' && !isLineGeom && isValidProjectedRing(ring)) {
+      if (layerKind === 'lot' && geometry.type === 'Polygon' && isValidProjectedRing(ring)) {
         // Extract segments independently for each closed component ring
         const n = ring.length;
-        const isClosed = ring[0].x === ring[n - 1].x && ring[0].y === ring[n - 1].y;
-        const segCount = isClosed ? n - 1 : n;
+        const ringClosed = ring[0].x === ring[n - 1].x && ring[0].y === ring[n - 1].y;
+        const segCount = ringClosed ? n - 1 : n;
         const ringSegments = [];
 
         for (let i = 0; i < segCount; i++) {
@@ -749,16 +785,25 @@ export function projectGeoJSON(geojson, targetBounds = null, options = {}) {
         if (ringSegments.length >= 3) {
           const defaultSetback = feat.properties?.setback ?? options.defaultSetback ?? 36;
           for (const { p1, p2, edgeIndex } of ringSegments) {
+            const segId = `seg-${nextSegId++}`;
+            const prevSeg =
+              existingSetbackMap.get(`${componentId}:${edgeIndex}`) ||
+              existingSetbackMap.get(`id:${segId}`);
             segments.push({
-              id: `seg-${nextSegId++}`,
+              id: segId,
               ringId: componentId,
+              edgeIndex,
               p1,
               p2,
-              setback: defaultSetback,
-              label: feat.properties?.name || `Lot Edge ${edgeIndex + 1}`,
+              pts: [p1, p2],
+              setback: prevSeg?.setback ?? defaultSetback,
+              label: prevSeg?.label || feat.properties?.name || `Lot Edge ${edgeIndex + 1}`,
             });
           }
         }
+      } else {
+        // Track closed state for non-lot features on transformed entry
+        transformedFeatures[transformedFeatures.length - 1].closed = isClosed;
       }
     }
   }
@@ -769,14 +814,17 @@ export function projectGeoJSON(geojson, targetBounds = null, options = {}) {
     setbackBufferResult = computeVariableBuffers(segments);
   }
 
-  // Register layers for compliance overlay (one independent layer per component polygon ring or polyline)
+  // Register layers for compliance overlay (one independent layer per component ring/line)
   for (const feat of transformedFeatures) {
     const type = feat.isLineGeom || feat.layerKind === 'easement' ? 'gisEasement' : 'gisLotLine';
+    const isClosed =
+      feat.geometry?.type === 'Polygon' ? true : feat.closed !== undefined ? feat.closed : false;
     layers.push({
       id: feat.id,
       parentId: feat.parentId,
       componentIndex: feat.componentIndex,
       type,
+      closed: isClosed,
       name: feat.properties.name || (type === 'gisLotLine' ? 'Lot Boundary' : 'Easement'),
       points: feat.points,
       bounds: getBounds(feat.points),
@@ -1381,8 +1429,14 @@ export class GISBridge {
         : null;
     const rawClone =
       geojson && typeof geojson === 'object' ? JSON.parse(JSON.stringify(geojson)) : null;
-
-    const projected = projectGeoJSON(geojson, options.targetBounds, options);
+    const mergedOptions = {
+      ...options,
+      existingSegments:
+        options.preserveSetbacks && Array.isArray(this.site?.segments)
+          ? this.site.segments
+          : options.existingSegments,
+    };
+    const projected = projectGeoJSON(geojson, options.targetBounds, mergedOptions);
     this.site.crs = projected.crs;
     this.site.sourceCRS = projected.sourceCRS;
     this.site.origin = projected.origin;
