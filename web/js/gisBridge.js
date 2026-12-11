@@ -12,7 +12,13 @@ import {
   lineIntersection,
   polygonArea,
 } from './geometry.js';
-import { normalizeCode } from './epsgRegistry.js';
+import {
+  normalizeCode,
+  isRegisteredEPSG,
+  getEPSGDefinition,
+  getCRSLinearUnitToInches,
+  METERS_TO_INCHES,
+} from './epsgRegistry.js';
 
 export { getBounds, boundsOverlap, pointInPolygon, lineIntersection, polygonArea };
 
@@ -269,18 +275,54 @@ export class SpatialRTree {
   }
 }
 
-function normalizeOriginObject(origin) {
-  if (!origin) return null;
-  if (Array.isArray(origin) && origin.length >= 2) {
-    const lon = Number(origin[0]);
-    const lat = Number(origin[1]);
+const EARTH_RADIUS_M = 6378137;
+const DEG_TO_RAD = Math.PI / 180;
+const DEFAULT_SITE_ORIGIN = { longitude: -122.4194, latitude: 37.7749 };
+
+function lonLatToMercator(lon, lat) {
+  const clampedLat = Math.max(-89.999999, Math.min(89.999999, lat));
+  const rad = clampedLat * DEG_TO_RAD;
+  return [
+    lon * DEG_TO_RAD * EARTH_RADIUS_M,
+    Math.log(Math.tan(Math.PI / 4 + rad / 2)) * EARTH_RADIUS_M,
+  ];
+}
+
+function mercatorToLonLat(mx, my) {
+  const lon = mx / (DEG_TO_RAD * EARTH_RADIUS_M);
+  const lat = (2 * Math.atan(Math.exp(my / EARTH_RADIUS_M)) - Math.PI / 2) / DEG_TO_RAD;
+  return [lon, lat];
+}
+
+function resolveCRSCode(raw) {
+  if (!raw) return '';
+  if (typeof raw === 'number') {
+    return Number.isInteger(raw) && raw > 0 ? `EPSG:${raw}` : '';
+  }
+  if (typeof raw === 'object') {
+    return resolveCRSCode(raw.epsg || raw.code || raw.crs || raw.proj4 || '');
+  }
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const upper = trimmed.toUpperCase();
+  if (upper === 'PLAN' || upper === 'LOCAL' || upper === 'INCHES') return 'PLAN';
+  return normalizeCode(trimmed) || trimmed;
+}
+
+function normalizeOriginOption(raw) {
+  if (!raw) return null;
+  if (Array.isArray(raw) && raw.length >= 2) {
+    const lon = Number(raw[0]);
+    const lat = Number(raw[1]);
     if (Number.isFinite(lon) && Number.isFinite(lat)) {
       return { longitude: lon, latitude: lat };
     }
+    return null;
   }
-  if (typeof origin === 'object') {
-    const lon = Number(origin.longitude ?? origin.lon ?? origin.x);
-    const lat = Number(origin.latitude ?? origin.lat ?? origin.y);
+  if (typeof raw === 'object') {
+    const lon = Number(raw.longitude ?? raw.lon ?? raw.x);
+    const lat = Number(raw.latitude ?? raw.lat ?? raw.y);
     if (Number.isFinite(lon) && Number.isFinite(lat)) {
       return { longitude: lon, latitude: lat };
     }
@@ -288,26 +330,27 @@ function normalizeOriginObject(origin) {
   return null;
 }
 
+function normalizeOriginObject(origin) {
+  return normalizeOriginOption(origin);
+}
+
 /**
  * Coordinate projection converting GeoJSON to plan canvas coordinates (inches).
+ * Converts ground coordinates directly to true architectural plan inches (1 m = 39.3700787 in)
+ * unless targetBounds or options.fitToBounds is explicitly supplied.
  */
 export function projectGeoJSON(geojson, targetBounds = null, options = {}) {
-  if (!geojson || typeof geojson !== 'object') {
-    return {
-      crs: options.crs || 'EPSG:4326',
-      origin: normalizeOriginObject(options.origin) || { longitude: -122.4194, latitude: 37.7749 },
-      features: [],
-      segments: [],
-      layers: [],
-    };
-  }
+  const sourceCRS =
+    resolveCRSCode(options.sourceCRS) ||
+    resolveCRSCode(geojson?.crs?.properties?.name) ||
+    resolveCRSCode(options.crs) ||
+    'EPSG:4326';
+  const crs = resolveCRSCode(options.crs) || sourceCRS || 'EPSG:4326';
+  const explicitOrigin = normalizeOriginOption(options.origin);
 
-  const rawTargetCRS = options.crs || geojson.crs?.properties?.name || 'EPSG:4326';
-  const crs = normalizeCode(rawTargetCRS) || rawTargetCRS;
-  const rawSourceCRS = options.sourceCRS || geojson.crs?.properties?.name || crs;
-  const sourceCRS = normalizeCode(rawSourceCRS) || rawSourceCRS;
-  const shouldFitBounds = Boolean(targetBounds || options.targetBounds || options.fitToBounds);
-  const bounds = targetBounds || options.targetBounds || { x: 100, y: 100, w: 1000, h: 800 };
+  if (!geojson || typeof geojson !== 'object') {
+    return { crs, sourceCRS, origin: explicitOrigin, features: [], segments: [], layers: [] };
+  }
 
   let rawFeatures = [];
   if (geojson.type === 'FeatureCollection') {
@@ -384,112 +427,217 @@ export function projectGeoJSON(geojson, targetBounds = null, options = {}) {
   };
 
   const allCoords = [];
+  const lotCoords = [];
   for (const feat of rawFeatures) {
     if (feat?.geometry) {
-      allCoords.push(...extractCoords(feat.geometry));
+      const featCoords = extractCoords(feat.geometry);
+      allCoords.push(...featCoords);
+      const isPolyGeom = feat.geometry.type === 'Polygon' || feat.geometry.type === 'MultiPolygon';
+      const rawKind =
+        feat.properties?.layer || feat.properties?.type || (isPolyGeom ? 'lot' : 'easement');
+      if (isPolyGeom && rawKind === 'lot') {
+        lotCoords.push(...featCoords);
+      }
     }
   }
 
   if (!allCoords.length) {
-    return {
-      crs,
-      origin: normalizeOriginObject(options.origin) || { longitude: -122.4194, latitude: 37.7749 },
-      features: [],
-      segments: [],
-      layers: [],
+    return { crs, sourceCRS, origin: explicitOrigin, features: [], segments: [], layers: [] };
+  }
+
+  const crsDef = getEPSGDefinition(crs) || (crs.startsWith('+') || crs.includes('[') ? crs : '');
+  const isPlanCRS = crs === 'PLAN';
+  const isUnrecognizedTargetEPSG = crs.startsWith('EPSG:') && !isRegisteredEPSG(crs);
+  const isUnrecognizedSourceEPSG = sourceCRS.startsWith('EPSG:') && !isRegisteredEPSG(sourceCRS);
+  const looksGeographic = allCoords.every((c) => Math.abs(c[0]) <= 180 && Math.abs(c[1]) <= 90);
+  const isGeographicCRS =
+    !isPlanCRS &&
+    (crs === 'EPSG:4326' ||
+      /\+proj=longlat\b/i.test(crsDef) ||
+      /^GEOGCS\[/i.test(crsDef) ||
+      (isUnrecognizedTargetEPSG && looksGeographic));
+  const isWebMercatorCRS =
+    !isPlanCRS && !isGeographicCRS && (crs === 'EPSG:3857' || /\+proj=merc\b/i.test(crsDef));
+
+  const toWGS84 = (c) => {
+    if (sourceCRS === 'EPSG:4326' || (isUnrecognizedSourceEPSG && looksGeographic)) {
+      return [c[0], c[1]];
+    }
+    if (sourceCRS === 'EPSG:3857') {
+      return mercatorToLonLat(c[0], c[1]);
+    }
+    const wgs = reproject(c, sourceCRS, 'EPSG:4326');
+    return Array.isArray(wgs) && Number.isFinite(wgs[0]) && Number.isFinite(wgs[1])
+      ? [wgs[0], wgs[1]]
+      : [c[0], c[1]];
+  };
+
+  const toTargetCoord = (c) => {
+    if (sourceCRS === crs) return [c[0], c[1]];
+    if (sourceCRS === 'EPSG:4326' && crs === 'EPSG:3857') {
+      return lonLatToMercator(c[0], c[1]);
+    }
+    if (sourceCRS === 'EPSG:3857' && crs === 'EPSG:4326') {
+      return mercatorToLonLat(c[0], c[1]);
+    }
+    const proj = reproject(c, sourceCRS, crs);
+    return Array.isArray(proj) && Number.isFinite(proj[0]) && Number.isFinite(proj[1])
+      ? [proj[0], proj[1]]
+      : [c[0], c[1]];
+  };
+
+  const anchorRawCoords = lotCoords.length > 0 ? lotCoords : allCoords;
+  let resolvedOrigin = explicitOrigin;
+  let projectToTrueInches;
+
+  if (isPlanCRS) {
+    resolvedOrigin = explicitOrigin || { ...DEFAULT_SITE_ORIGIN };
+    projectToTrueInches = (c) => {
+      const tc = toTargetCoord(c);
+      return {
+        ix: Number.isFinite(tc[0]) ? tc[0] : 0,
+        iy: Number.isFinite(tc[1]) ? tc[1] : 0,
+      };
+    };
+  } else if (isGeographicCRS || isWebMercatorCRS) {
+    if (!resolvedOrigin) {
+      let minLon = Infinity,
+        minLat = Infinity,
+        maxLon = -Infinity,
+        maxLat = -Infinity;
+      for (const rawPt of anchorRawCoords) {
+        const [lon, lat] = toWGS84(rawPt);
+        if (!Number.isFinite(lon) || !Number.isFinite(lat)) continue;
+        if (lon < minLon) minLon = lon;
+        if (lat < minLat) minLat = lat;
+        if (lon > maxLon) maxLon = lon;
+        if (lat > maxLat) maxLat = lat;
+      }
+      resolvedOrigin =
+        Number.isFinite(minLon) && Number.isFinite(minLat)
+          ? { longitude: (minLon + maxLon) / 2, latitude: (minLat + maxLat) / 2 }
+          : { ...DEFAULT_SITE_ORIGIN };
+    }
+    const [mx0, my0] = lonLatToMercator(resolvedOrigin.longitude, resolvedOrigin.latitude);
+    const clampedLat0 = Math.max(-89.999999, Math.min(89.999999, resolvedOrigin.latitude));
+    const tangentScale = Math.cos(clampedLat0 * DEG_TO_RAD) * METERS_TO_INCHES;
+
+    projectToTrueInches = (c) => {
+      let mx, my;
+      if (isWebMercatorCRS) {
+        const mc = toTargetCoord(c);
+        mx = mc[0];
+        my = mc[1];
+      } else {
+        const wgs = toWGS84(c);
+        [mx, my] = lonLatToMercator(wgs[0], wgs[1]);
+      }
+      if (!Number.isFinite(mx) || !Number.isFinite(my)) return { ix: 0, iy: 0 };
+      return {
+        ix: (mx - mx0) * tangentScale,
+        iy: (my0 - my) * tangentScale,
+      };
+    };
+  } else {
+    const unitToInches = getCRSLinearUnitToInches(crsDef || crs, options.units);
+    let px0 = 0;
+    let py0 = 0;
+
+    if (resolvedOrigin) {
+      const projOrig = isUnrecognizedTargetEPSG
+        ? [resolvedOrigin.longitude, resolvedOrigin.latitude]
+        : reproject([resolvedOrigin.longitude, resolvedOrigin.latitude], 'EPSG:4326', crs);
+      if (Array.isArray(projOrig) && Number.isFinite(projOrig[0]) && Number.isFinite(projOrig[1])) {
+        px0 = projOrig[0];
+        py0 = projOrig[1];
+      }
+    } else {
+      let minTx = Infinity,
+        minTy = Infinity,
+        maxTx = -Infinity,
+        maxTy = -Infinity;
+      for (const rawPt of anchorRawCoords) {
+        const tc = toTargetCoord(rawPt);
+        if (!Number.isFinite(tc[0]) || !Number.isFinite(tc[1])) continue;
+        if (tc[0] < minTx) minTx = tc[0];
+        if (tc[1] < minTy) minTy = tc[1];
+        if (tc[0] > maxTx) maxTx = tc[0];
+        if (tc[1] > maxTy) maxTy = tc[1];
+      }
+      if (Number.isFinite(minTx) && Number.isFinite(minTy)) {
+        px0 = (minTx + maxTx) / 2;
+        py0 = (minTy + maxTy) / 2;
+      }
+      if (!isUnrecognizedTargetEPSG) {
+        const wgsOrig = reproject([px0, py0], crs, 'EPSG:4326');
+        resolvedOrigin =
+          Array.isArray(wgsOrig) && Number.isFinite(wgsOrig[0]) && Number.isFinite(wgsOrig[1])
+            ? { longitude: wgsOrig[0], latitude: wgsOrig[1] }
+            : { ...DEFAULT_SITE_ORIGIN };
+      } else {
+        resolvedOrigin = { ...DEFAULT_SITE_ORIGIN };
+      }
+    }
+
+    projectToTrueInches = (c) => {
+      const tc = toTargetCoord(c);
+      if (!Number.isFinite(tc[0]) || !Number.isFinite(tc[1])) return { ix: 0, iy: 0 };
+      return {
+        ix: (tc[0] - px0) * unitToInches,
+        iy: (py0 - tc[1]) * unitToInches,
+      };
     };
   }
 
-  // Compute WGS84 parcel centroid (or honor explicit options.origin)
-  let minLon = Infinity,
-    minLat = Infinity,
-    maxLon = -Infinity,
-    maxLat = -Infinity;
-  for (const c of allCoords) {
-    const wgs = sourceCRS === 'EPSG:4326' ? c : reproject(c, sourceCRS, 'EPSG:4326');
-    if (Array.isArray(wgs) && Number.isFinite(wgs[0]) && Number.isFinite(wgs[1])) {
-      if (wgs[0] < minLon) minLon = wgs[0];
-      if (wgs[1] < minLat) minLat = wgs[1];
-      if (wgs[0] > maxLon) maxLon = wgs[0];
-      if (wgs[1] > maxLat) maxLat = wgs[1];
-    }
-  }
+  const effectiveBounds =
+    targetBounds ||
+    options.targetBounds ||
+    (options.fitToBounds
+      ? typeof options.fitToBounds === 'object'
+        ? options.fitToBounds
+        : { x: 100, y: 100, w: 1000, h: 800 }
+      : null);
 
-  const explicitOrigin = normalizeOriginObject(options.origin);
-  const originObj =
-    explicitOrigin ||
-    (Number.isFinite(minLon) && Number.isFinite(minLat)
-      ? { longitude: (minLon + maxLon) / 2, latitude: (minLat + maxLat) / 2 }
-      : { longitude: -122.4194, latitude: 37.7749 });
-  const planTarget = { epsg: 'PLAN', origin: [originObj.longitude, originObj.latitude] };
+  let transformCoord;
+  if (effectiveBounds) {
+    const planarCoords = allCoords.map(projectToTrueInches);
+    let minIx = Infinity,
+      minIy = Infinity,
+      maxIx = -Infinity,
+      maxIy = -Infinity;
+    for (const p of planarCoords) {
+      if (p.ix < minIx) minIx = p.ix;
+      if (p.iy < minIy) minIy = p.iy;
+      if (p.ix > maxIx) maxIx = p.ix;
+      if (p.iy > maxIy) maxIy = p.iy;
+    }
+
+    const rangeX = maxIx - minIx || 1;
+    const rangeY = maxIy - minIy || 1;
+
+    // Scale to fit target bounds while maintaining aspect ratio
+    const scale = Math.min(effectiveBounds.w / rangeX, effectiveBounds.h / rangeY);
+    const offsetX = effectiveBounds.x + (effectiveBounds.w - rangeX * scale) / 2;
+    const offsetY = effectiveBounds.y + (effectiveBounds.h - rangeY * scale) / 2;
+
+    transformCoord = (c) => {
+      const p = projectToTrueInches(c);
+      const x = offsetX + (p.ix - minIx) * scale;
+      const y = offsetY + (p.iy - minIy) * scale;
+      return { x: Math.round(x * 100) / 100, y: Math.round(y * 100) / 100 };
+    };
+  } else {
+    transformCoord = (c) => {
+      const p = projectToTrueInches(c);
+      return { x: Math.round(p.ix * 100) / 100, y: Math.round(p.iy * 100) / 100 };
+    };
+  }
 
   const toTargetCRSCoord = (c) => {
     if (sourceCRS === crs) return [...c];
     const conv = reproject(c, sourceCRS, crs);
     return Array.isArray(conv) ? conv : [...c];
   };
-
-  let transformCoord;
-  if (shouldFitBounds) {
-    // Legacy opt-in targetBounds normalization
-    const projectPoint = (c) => {
-      const wgs84 = sourceCRS === 'EPSG:4326' ? c : reproject(c, sourceCRS, 'EPSG:4326');
-      const lon = wgs84[0];
-      const lat = wgs84[1];
-
-      if (isNaN(lon) || isNaN(lat)) {
-        return { px: 0, py: 0 };
-      }
-
-      if (sourceCRS === 'EPSG:3857') {
-        return { px: lon, py: lat };
-      }
-
-      const clampedLat = Math.max(-89.9, Math.min(89.9, lat));
-      const rad = (clampedLat * Math.PI) / 180;
-      const px = lon * 111319.49;
-      const py = Math.log(Math.tan(Math.PI / 4 + rad / 2)) * 6378137;
-
-      return {
-        px: isNaN(px) ? lon : px,
-        py: isNaN(py) ? lat : py,
-      };
-    };
-
-    const planarCoords = allCoords.map(projectPoint);
-    let minPx = Infinity,
-      minPy = Infinity,
-      maxPx = -Infinity,
-      maxPy = -Infinity;
-    for (const p of planarCoords) {
-      if (p.px < minPx) minPx = p.px;
-      if (p.py < minPy) minPy = p.py;
-      if (p.px > maxPx) maxPx = p.px;
-      if (p.py > maxPy) maxPy = p.py;
-    }
-
-    const rangeX = maxPx - minPx || 1;
-    const rangeY = maxPy - minPy || 1;
-
-    const scale = Math.min(bounds.w / rangeX, bounds.h / rangeY);
-    const offsetX = bounds.x + (bounds.w - rangeX * scale) / 2;
-    const offsetY = bounds.y + (bounds.h - rangeY * scale) / 2;
-
-    transformCoord = (cSource) => {
-      const p = projectPoint(cSource);
-      const x = offsetX + (p.px - minPx) * scale;
-      const y = offsetY + (maxPy - p.py) * scale;
-      return { x: Math.round(x * 100) / 100, y: Math.round(y * 100) / 100 };
-    };
-  } else {
-    // Unified ground-scale projection via reproject anchored at planTarget.origin
-    transformCoord = (_cSource, cTarget) => {
-      const pt = reproject(cTarget, crs, planTarget);
-      const x = Array.isArray(pt) && Number.isFinite(pt[0]) ? pt[0] : 0;
-      const y = Array.isArray(pt) && Number.isFinite(pt[1]) ? pt[1] : 0;
-      return { x: Math.round(x * 100) / 100, y: Math.round(y * 100) / 100 };
-    };
-  }
 
   const ensureClosedRawRing = (coords) => {
     if (coords.length < 3) return coords;
@@ -568,11 +716,16 @@ export function projectGeoJSON(geojson, targetBounds = null, options = {}) {
     const baseId = feat.id || `feat-${nextFeatId++}`;
     const parentId = feat.parentId || baseId;
     const sourceGeometryType = feat.sourceGeometryType || geom.type;
+    const isLineGeom = geom.type === 'LineString' || geom.type === 'MultiLineString';
     const layerKind =
       feat.layerKind ||
-      feat.properties?.layer ||
-      feat.properties?.type ||
-      (geom.type.includes('Polygon') ? 'lot' : 'easement');
+      (isLineGeom
+        ? feat.properties?.layer === 'lot'
+          ? 'lot'
+          : 'easement'
+        : feat.properties?.layer ||
+          feat.properties?.type ||
+          (geom.type.includes('Polygon') ? 'lot' : 'easement'));
     const components = [];
 
     if (geom.type === 'Polygon') {
@@ -611,6 +764,7 @@ export function projectGeoJSON(geojson, targetBounds = null, options = {}) {
         properties: feat.properties ? { ...feat.properties } : {},
         geometry,
         layerKind,
+        isLineGeom,
         points: ring,
       });
 
@@ -662,7 +816,7 @@ export function projectGeoJSON(geojson, targetBounds = null, options = {}) {
 
   // Register layers for compliance overlay (one independent layer per component ring/line)
   for (const feat of transformedFeatures) {
-    const type = feat.layerKind === 'easement' ? 'gisEasement' : 'gisLotLine';
+    const type = feat.isLineGeom || feat.layerKind === 'easement' ? 'gisEasement' : 'gisLotLine';
     const isClosed =
       feat.geometry?.type === 'Polygon' ? true : feat.closed !== undefined ? feat.closed : false;
     layers.push({
@@ -683,7 +837,8 @@ export function projectGeoJSON(geojson, targetBounds = null, options = {}) {
 
   return {
     crs,
-    origin: originObj,
+    sourceCRS,
+    origin: resolvedOrigin,
     features: transformedFeatures,
     segments,
     layers,
@@ -1257,7 +1412,9 @@ export class GISBridge {
   constructor(siteState = null) {
     this.site = siteState || {
       crs: 'EPSG:4326',
-      origin: { longitude: -122.4194, latitude: 37.7749 },
+      sourceCRS: 'EPSG:4326',
+      origin: null,
+      rawGeoJSON: null,
       features: [],
       segments: [],
       layers: [],
@@ -1266,6 +1423,12 @@ export class GISBridge {
   }
 
   importGeoJSON(geojson, options = {}) {
+    const prevSegments =
+      options.preserveSetbacks && Array.isArray(this.site.segments)
+        ? this.site.segments.map((s) => ({ ...s }))
+        : null;
+    const rawClone =
+      geojson && typeof geojson === 'object' ? JSON.parse(JSON.stringify(geojson)) : null;
     const mergedOptions = {
       ...options,
       existingSegments:
@@ -1275,12 +1438,95 @@ export class GISBridge {
     };
     const projected = projectGeoJSON(geojson, options.targetBounds, mergedOptions);
     this.site.crs = projected.crs;
+    this.site.sourceCRS = projected.sourceCRS;
     this.site.origin = projected.origin;
+    this.site.rawGeoJSON = rawClone;
     this.site.features = projected.features;
     this.site.segments = projected.segments;
     this.site.layers = projected.layers;
+
+    if (prevSegments && prevSegments.length > 0 && this.site.segments.length > 0) {
+      this._restoreSegmentSetbacks(prevSegments);
+    }
+
+    const attrText = options.attributionText ?? geojson?.attributionText ?? null;
+    const provider = options.provider ?? geojson?.provider ?? null;
+    const licenseUrl = options.licenseUrl ?? geojson?.licenseUrl ?? null;
+    const geoBounds = options.geoBounds ?? geojson?.geoBounds ?? null;
+    if (attrText !== null || this.site.attributionText === undefined) {
+      this.site.attributionText = attrText;
+    }
+    if (provider !== null || this.site.provider === undefined) {
+      this.site.provider = provider;
+    }
+    if (licenseUrl !== null || this.site.licenseUrl === undefined) {
+      this.site.licenseUrl = licenseUrl;
+    }
+    if (geoBounds !== null) {
+      this.site.geoBounds = geoBounds;
+    }
+
     this.rebuildIndex();
     return this.site;
+  }
+
+  reprojectSite(targetCRS, options = {}) {
+    if (!this.site.rawGeoJSON) {
+      if (targetCRS) {
+        this.site.crs = resolveCRSCode(targetCRS) || targetCRS;
+      }
+      return this.site;
+    }
+    return this.importGeoJSON(this.site.rawGeoJSON, {
+      ...options,
+      crs: targetCRS,
+      sourceCRS: options.sourceCRS || this.site.sourceCRS,
+      origin: options.origin || this.site.origin,
+      preserveSetbacks: options.preserveSetbacks !== false,
+    });
+  }
+
+  _restoreSegmentSetbacks(prevSegments) {
+    const prevById = new Map();
+    const prevByRingOrder = new Map();
+    const ringCounts = new Map();
+
+    for (const prev of prevSegments) {
+      if (!prev) continue;
+      if (prev.id) prevById.set(prev.id, prev);
+      const rKey = prev.ringId ?? '__default__';
+      const idx = ringCounts.get(rKey) || 0;
+      ringCounts.set(rKey, idx + 1);
+      prevByRingOrder.set(`${rKey}:${idx}`, prev);
+    }
+
+    const nextRingCounts = new Map();
+    let changed = false;
+    for (const seg of this.site.segments) {
+      const rKey = seg.ringId ?? '__default__';
+      const idx = nextRingCounts.get(rKey) || 0;
+      nextRingCounts.set(rKey, idx + 1);
+      const match = prevById.get(seg.id) || prevByRingOrder.get(`${rKey}:${idx}`);
+      if (match) {
+        if (typeof match.setback === 'number' && Number.isFinite(match.setback)) {
+          if (seg.setback !== match.setback) changed = true;
+          seg.setback = match.setback;
+        }
+        if (match.label) {
+          seg.label = match.label;
+        }
+      }
+    }
+
+    if (changed && this.site.segments.length >= 3) {
+      const setbackResult = computeVariableBuffers(this.site.segments);
+      this.site.layers = this.site.layers.filter((l) => l.type !== 'gisSetbackBuffer');
+      if (setbackResult.rings && setbackResult.rings.length > 0) {
+        this.site.layers.push(...setbackResult.rings);
+      } else {
+        this.site.layers.push(setbackResult);
+      }
+    }
   }
 
   setSegmentSetback(segmentId, setbackDistance) {
