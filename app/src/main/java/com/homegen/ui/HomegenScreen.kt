@@ -1,6 +1,5 @@
 package com.homegen.ui
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -12,16 +11,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.BottomSheetScaffold
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.SheetValue
-import androidx.compose.material3.Text
 import androidx.compose.material3.rememberBottomSheetScaffoldState
 import androidx.compose.material3.rememberStandardBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -32,7 +29,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -49,10 +45,22 @@ import com.homegen.designer3d.input.InteractionMode
 import com.homegen.designer3d.rendering.FilamentSurfaceManager
 import com.homegen.electrical.ElectricalLayer
 import com.homegen.electrical.ElectricalOverlayController
+import com.homegen.spatial.GisApiKeyStore
+import com.homegen.spatial.GisIngestionClient
+import com.homegen.spatial.SpatialCoreJni
 import com.homegen.styles.model.DesignStyle
 import com.homegen.styles.ui.DesignStyleBrowser
 import com.homegen.templates.ui.RoomTemplatePanel
 import com.ktheme.android.KthemeComposeTheme
+import com.ktheme.android.ui.KthemeBadge
+import com.ktheme.android.ui.KthemeBadgeVariant
+import com.ktheme.android.ui.KthemeButton
+import com.ktheme.android.ui.KthemeButtonVariant
+import com.ktheme.android.ui.KthemeIconButton
+import com.ktheme.android.ui.KthemeNavigationRail
+import com.ktheme.android.ui.KthemeNavigationRailItem
+import com.ktheme.android.ui.KthemeText
+import com.ktheme.android.ui.KthemeTextVariant
 import kotlinx.coroutines.launch
 
 /**
@@ -78,8 +86,31 @@ fun HomegenScreen(
     var overlayLegend by remember { mutableStateOf<String?>(null) }
     var currentMode by remember { mutableStateOf<InteractionMode>(InteractionMode.Select) }
     var currentFloor by remember { mutableIntStateOf(0) }
+    var showLevelPropertiesDialog by remember { mutableStateOf(false) }
+    var levelProperties by remember {
+        mutableStateOf(
+            LevelProperties(
+                name = "Floor 1",
+                elevationInches = 0.0,
+                storyHeightInches = 106.0,
+                slabThicknessInches = 10.0,
+                ceilingHeightInches = 96.0,
+                isSubterranean = false,
+            ),
+        )
+    }
     var overlayScreen by remember { mutableStateOf(OverlayScreen.NONE) }
     var activeStyle by remember { mutableStateOf<DesignStyle?>(null) }
+    var showGisDialog by remember { mutableStateOf(false) }
+    var activeGisAttribution by remember { mutableStateOf<String?>(null) }
+
+    val appContext = LocalContext.current
+    val gisKeyStore = remember(appContext) { GisApiKeyStore(appContext) }
+    val gisClient = remember(gisKeyStore) { GisIngestionClient(gisKeyStore) }
+    val spatialCore = remember { SpatialCoreJni() }
+    DisposableEffect(spatialCore) {
+        onDispose { spatialCore.close() }
+    }
 
     val canUndo by commandStack.canUndo.collectAsState()
     val canRedo by commandStack.canRedo.collectAsState()
@@ -154,10 +185,15 @@ fun HomegenScreen(
                         scope.launch { scaffoldState.bottomSheetState.hide() }
                     },
                 )
-            } ?: Text("Loading catalog...", modifier = Modifier.padding(16.dp))
+            } ?: KthemeText("Loading catalog...", modifier = Modifier.padding(16.dp), variant = KthemeTextVariant.Muted)
         },
         sheetPeekHeight = 0.dp,
     ) { innerPadding ->
+        val currentColorScheme = MaterialTheme.colorScheme
+        LaunchedEffect(currentColorScheme) {
+            surfaceManager.updateTheme(currentColorScheme)
+        }
+
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -176,13 +212,13 @@ fun HomegenScreen(
             // Overlay legend
             overlayLegend?.let { legend ->
                 if (legend.isNotEmpty()) {
-                    Text(
+                    KthemeText(
                         text = legend,
                         modifier = Modifier
                             .align(Alignment.TopStart)
                             .padding(12.dp),
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurface,
+                        variant = KthemeTextVariant.Primary,
                     )
                 }
             }
@@ -196,34 +232,26 @@ fun HomegenScreen(
                     is InteractionMode.Paint -> "Paint"
                     else -> ""
                 }
-                Text(
+                KthemeBadge(
                     text = modeName,
+                    variant = KthemeBadgeVariant.Brand,
                     modifier = Modifier
                         .align(Alignment.TopCenter)
-                        .padding(top = 12.dp)
-                        .background(
-                            MaterialTheme.colorScheme.primaryContainer,
-                            shape = RoundedCornerShape(KthemeComposeTheme.layout.cornerControlDp.dp),
-                        )
-                        .padding(horizontal = 12.dp, vertical = 4.dp),
-                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        .padding(top = 12.dp),
+                    shape = RoundedCornerShape(KthemeComposeTheme.layout.cornerControlDp.dp),
                     style = MaterialTheme.typography.labelMedium,
                 )
             }
 
             // Active style indicator
             activeStyle?.let { style ->
-                Text(
+                KthemeBadge(
                     text = "Style: ${style.name}",
+                    variant = KthemeBadgeVariant.Highlight,
                     modifier = Modifier
                         .align(Alignment.TopStart)
-                        .padding(start = 12.dp, top = 40.dp)
-                        .background(
-                            MaterialTheme.colorScheme.tertiaryContainer,
-                            shape = RoundedCornerShape(KthemeComposeTheme.layout.cornerTileDp.dp),
-                        )
-                        .padding(horizontal = 10.dp, vertical = 3.dp),
-                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                        .padding(start = 12.dp, top = 40.dp),
+                    shape = RoundedCornerShape(KthemeComposeTheme.layout.cornerTileDp.dp),
                     style = MaterialTheme.typography.labelSmall,
                 )
             }
@@ -235,19 +263,19 @@ fun HomegenScreen(
                     .padding(8.dp),
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                IconButton(
+                KthemeIconButton(
                     onClick = { commandStack.undo() },
                     enabled = canUndo,
                     modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
                 ) {
-                    Text("↩", style = MaterialTheme.typography.titleLarge)
+                    KthemeText("↩", style = MaterialTheme.typography.titleLarge)
                 }
-                IconButton(
+                KthemeIconButton(
                     onClick = { commandStack.redo() },
                     enabled = canRedo,
                     modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
                 ) {
-                    Text("↪", style = MaterialTheme.typography.titleLarge)
+                    KthemeText("↪", style = MaterialTheme.typography.titleLarge)
                 }
             }
 
@@ -255,23 +283,80 @@ fun HomegenScreen(
             FloorSelector(
                 currentFloor = currentFloor,
                 onFloorUp = {
-                    val newFloor = (currentFloor + 1).coerceIn(0, 5)
+                    val newFloor = (currentFloor + 1).coerceIn(-2, 5)
                     if (newFloor != currentFloor) {
                         currentFloor = newFloor
+                        levelProperties = levelProperties.copy(
+                            name = if (newFloor < 0) "Basement ${-newFloor}" else "Floor ${newFloor + 1}",
+                            elevationInches = newFloor * levelProperties.storyHeightInches,
+                            isSubterranean = newFloor < 0,
+                        )
                         surfaceManager.sceneController.setFloorLevel(currentFloor)
                     }
                 },
                 onFloorDown = {
-                    val newFloor = (currentFloor - 1).coerceIn(0, 5)
+                    val newFloor = (currentFloor - 1).coerceIn(-2, 5)
                     if (newFloor != currentFloor) {
                         currentFloor = newFloor
+                        levelProperties = levelProperties.copy(
+                            name = if (newFloor < 0) "Basement ${-newFloor}" else "Floor ${newFloor + 1}",
+                            elevationInches = newFloor * levelProperties.storyHeightInches,
+                            isSubterranean = newFloor < 0,
+                        )
                         surfaceManager.sceneController.setFloorLevel(currentFloor)
                     }
                 },
+                minFloor = -2,
+                maxFloor = 5,
+                elevationBadge = "${if (levelProperties.elevationInches >= 0) "+" else ""}${levelProperties.elevationInches.toInt()}\"",
+                onEditProperties = { showLevelPropertiesDialog = true },
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
                     .padding(8.dp),
             )
+
+            if (showLevelPropertiesDialog) {
+                LevelPropertiesDialog(
+                    initialProperties = levelProperties,
+                    onConfirm = { updated ->
+                        levelProperties = updated
+                        showLevelPropertiesDialog = false
+                    },
+                    onDismiss = { showLevelPropertiesDialog = false },
+                )
+            }
+
+            if (showGisDialog) {
+                GisImportDialog(
+                    keyStore = gisKeyStore,
+                    gisClient = gisClient,
+                    spatialCore = spatialCore,
+                    onImported = { bundle ->
+                        val licSuffix = if (bundle.aggregatedLicenses.isNotEmpty()) {
+                            " · " + bundle.aggregatedLicenses.joinToString(" · ")
+                        } else {
+                            ""
+                        }
+                        activeGisAttribution = bundle.aggregatedAttribution + licSuffix
+                        showGisDialog = false
+                    },
+                    onDismiss = { showGisDialog = false },
+                )
+            }
+
+            activeGisAttribution?.let { attr ->
+                if (attr.isNotBlank()) {
+                    KthemeBadge(
+                        text = attr,
+                        variant = KthemeBadgeVariant.Highlight,
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(end = 12.dp, bottom = 92.dp),
+                        shape = RoundedCornerShape(KthemeComposeTheme.layout.cornerTileDp.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                }
+            }
 
             // Adaptive Navigation (Rail >= 720dp vs Bar < 720dp)
             val screenWidth = LocalConfiguration.current.screenWidthDp
@@ -300,22 +385,24 @@ fun HomegenScreen(
                         overlayController.disable()
                     }
                 },
+                NavigationToolItem("gis", "GIS", showGisDialog) {
+                    showGisDialog = true
+                },
             )
 
             if (screenWidth >= layoutConfig.adaptiveWidthDp) {
                 // Wide layout (>= 720dp): Navigation Rail along left
-                NavigationRail(
+                KthemeNavigationRail(
                     modifier = Modifier
                         .align(Alignment.CenterStart)
-                        .padding(8.dp)
-                        .clip(RoundedCornerShape(layoutConfig.cornerPanelDp.dp)),
+                        .padding(8.dp),
                 ) {
                     navItems.forEach { item ->
-                        NavigationRailItem(
+                        KthemeNavigationRailItem(
                             selected = item.isActive,
                             onClick = item.onClick,
-                            icon = { Text(item.label.take(1)) },
-                            label = { Text(item.label) },
+                            icon = { KthemeText(item.label.take(1)) },
+                            label = { KthemeText(item.label) },
                             modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
                         )
                     }
@@ -371,7 +458,10 @@ fun HomegenScreen(
                         ToolButton("Templates") {
                             overlayScreen = OverlayScreen.ROOM_TEMPLATES
                         }
-                        FilledTonalButton(
+                        ToolButton("GIS", showGisDialog) {
+                            showGisDialog = true
+                        }
+                        KthemeButton(
                             onClick = {
                                 val selectedId = surfaceManager.sceneController.selectedObjectId
                                 if (selectedId != null) {
@@ -379,9 +469,9 @@ fun HomegenScreen(
                                 }
                             },
                             modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
-                            shape = RoundedCornerShape(layoutConfig.cornerControlDp.dp),
+                            variant = KthemeButtonVariant.Tonal,
                         ) {
-                            Text("Delete")
+                            KthemeText("Delete")
                         }
                     }
                 }
@@ -402,19 +492,12 @@ private fun ToolButton(
     isActive: Boolean = false,
     onClick: () -> Unit,
 ) {
-    FilledTonalButton(
+    KthemeButton(
         onClick = onClick,
         modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
         shape = RoundedCornerShape(KthemeComposeTheme.layout.cornerControlDp.dp),
-        colors = if (isActive) {
-            androidx.compose.material3.ButtonDefaults.filledTonalButtonColors(
-                containerColor = MaterialTheme.colorScheme.primary,
-                contentColor = MaterialTheme.colorScheme.onPrimary,
-            )
-        } else {
-            androidx.compose.material3.ButtonDefaults.filledTonalButtonColors()
-        },
+        variant = if (isActive) KthemeButtonVariant.Brand else KthemeButtonVariant.Tonal,
     ) {
-        Text(label)
+        KthemeText(label)
     }
 }

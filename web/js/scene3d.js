@@ -5,19 +5,23 @@ import { RoomEnvironment } from '#three/addons/RoomEnvironment.js';
 import { HDRLoader } from '#three/addons/HDRLoader.js';
 import {
   WT,
-  WALLS,
   wallSeg,
   wallLength,
   wallNeighbors,
+  subtractInterval,
   interior,
+  footprint,
   csgExteriorCladdingIntervals,
   subtractInterval,
   lv,
   getRoomPoints,
+  getRoomWallKeys,
   getRoomBoundingBox,
   resolveWallIndex,
   getArcParameters,
   pointOnArc,
+  tessellateArc,
+  getWallBulge,
 } from './geometry.js';
 import { OPENING_BY_ID, ITEM_BY_ID, WALL_BY_ID, FLOOR_BY_ID } from './catalog.js';
 import { wallOpenings, openingInfo } from './codes.js';
@@ -39,16 +43,20 @@ import {
 import { buildWindow3DMesh } from './windowBuilder.js';
 import { buildDoor3DMesh } from './doorBuilder.js';
 import { getTextureUrl } from './textureStore.js';
-import { getWallUV } from './model.js';
+import { getWallFinish, getWallUV, getWallAssemblyOverrides, moveRoom } from './model.js';
+import { normalizeElevationUnit } from './elevationEngine.js';
 import { getToken, subscribe } from './kthemeTokens.js';
 import { rateLimitedFetch } from './rateLimiter.js';
 import {
   TransformGizmo,
   getConstraintHandles,
+  resizeRoomWithConstraints,
   stepResize,
   fmtDimensionText,
   fmtLenInches,
   createGridSettings,
+  parseCoordinateInput,
+  normalizeRotationDegrees,
 } from '../../designer3d/tools/index.mjs';
 
 const S = 1 / 12;
@@ -62,20 +70,123 @@ export function announce3DStateChange(message) {
   }
 }
 
+const escHtml = (s) =>
+  String(s ?? '').replace(
+    /[&<>"]/g,
+    (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]
+  );
+
+let cachedA11yDoc = null;
+let cachedA11yGetById = null;
+let cachedA11yContainer = null;
+let lastA11ySummaryHtml = null;
+let lastA11ySummaryText = null;
+
+function isA11yElementAttached(el, doc) {
+  if (!el || !doc || doc !== cachedA11yDoc || doc.getElementById !== cachedA11yGetById) {
+    return false;
+  }
+  if (el.ownerDocument && el.ownerDocument !== doc) return false;
+  if (typeof el.isConnected === 'boolean') return el.isConnected;
+  if (typeof doc.contains === 'function') return doc.contains(el);
+  if (el.parentNode !== undefined) return el.parentNode !== null;
+  if (el.parentElement !== undefined) return el.parentElement !== null;
+  return false;
+}
+
 export function updateView3dA11yTree(state, curLevel = 0, cameraMode = 'orbit') {
   if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
-  const container = document.getElementById('view3d-fallback-summary');
-  if (!container) return;
 
+  if (!isA11yElementAttached(cachedA11yContainer, document)) {
+    cachedA11yDoc = document;
+    cachedA11yGetById = document.getElementById;
+    const nextContainer = document.getElementById('view3d-fallback-summary');
+    if (nextContainer !== cachedA11yContainer) {
+      cachedA11yContainer = nextContainer;
+      lastA11ySummaryHtml = null;
+      lastA11ySummaryText = null;
+    }
+  }
+  if (!cachedA11yContainer) return;
+
+  const level = typeof curLevel === 'number' && !Number.isNaN(curLevel) ? curLevel : 0;
   const modeLabel =
     cameraMode === 'walkthrough' || cameraMode === 'walk'
       ? 'First-Person Walkthrough'
       : 'Orbit View';
-  const roomCount = ((state && state.rooms) || []).filter(
-    (r) => (r.level || 0) === curLevel
-  ).length;
+  const roomsOnLevel = (state && Array.isArray(state.rooms) ? state.rooms : []).filter(
+    (r) => r && (r.level || 0) === level
+  );
 
-  container.textContent = `3D Viewport in ${modeLabel} mode. Rendering Level ${curLevel + 1} with ${roomCount} room(s) and standard scene lighting.`;
+  const summaryText = `3D Viewport in ${modeLabel} mode. Rendering Level ${level + 1} with ${roomsOnLevel.length} room(s) and standard scene lighting.`;
+
+  if (!('innerHTML' in cachedA11yContainer)) {
+    if (summaryText === lastA11ySummaryText) return;
+    cachedA11yContainer.textContent = summaryText;
+    lastA11ySummaryText = summaryText;
+    return;
+  }
+
+  let html = `<p>${summaryText}</p>`;
+
+  if (roomsOnLevel.length === 0) {
+    html += `<p>Level ${level + 1} is empty. Switch to 2D plan view to add rooms or furniture.</p>`;
+  } else {
+    html += '<ul>';
+    for (const r of roomsOnLevel) {
+      let wIn = typeof r.w === 'number' ? r.w : 0;
+      let hIn = typeof r.h === 'number' ? r.h : 0;
+      if ((wIn <= 0 || hIn <= 0) && Array.isArray(r.points) && r.points.length >= 3) {
+        const bbox = getRoomBoundingBox(getRoomPoints(r));
+        wIn = bbox.w;
+        hIn = bbox.h;
+      }
+      const wFeet = Math.round((wIn / 12) * 10) / 10;
+      const hFeet = Math.round((hIn / 12) * 10) / 10;
+      const ceilIn = typeof r.ceiling === 'number' ? r.ceiling : 96;
+      const ceilFeet = Math.round((ceilIn / 12) * 10) / 10;
+      const dimsText =
+        wIn > 0 && hIn > 0
+          ? `${wFeet} ft by ${hFeet} ft (${ceilFeet} ft ceiling)`
+          : `${ceilFeet} ft ceiling`;
+
+      const floorId = r.floor || 'floor_oak';
+      const floorName = FLOOR_BY_ID[floorId]?.name || floorId;
+
+      const wallIds =
+        r.walls && typeof r.walls === 'object' && Object.keys(r.walls).length > 0
+          ? Object.values(r.walls)
+          : ['paint_white'];
+      const wallNames = Array.from(
+        new Set(
+          wallIds.map((id) =>
+            WALL_BY_ID[id]?.name
+              ? WALL_BY_ID[id].name
+              : String(id).startsWith('tex_')
+                ? 'Custom texture'
+                : String(id)
+          )
+        )
+      );
+
+      const openingList = (r.openings || [])
+        .map((o) => OPENING_BY_ID[o.type]?.name || o.type)
+        .join(', ');
+      const itemList = (r.items || []).map((it) => ITEM_BY_ID[it.type]?.name || it.type).join(', ');
+
+      html += `<li><strong>${escHtml(r.name || 'Unnamed Room')}</strong>: ${escHtml(dimsText)}. `;
+      html += `Finishes: ${escHtml(floorName)} floor, ${escHtml(wallNames.join(', '))} walls. `;
+      html += `Openings: ${escHtml(openingList || 'None')}. `;
+      html += `Items: ${escHtml(itemList || 'None')}.</li>`;
+    }
+    html += '</ul>';
+  }
+
+  if (html === lastA11ySummaryHtml && cachedA11yContainer.innerHTML !== '') {
+    return;
+  }
+  cachedA11yContainer.innerHTML = html;
+  lastA11ySummaryHtml = html;
 }
 
 export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
@@ -117,11 +228,35 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
   focusOverlay.visible = false;
   scene.add(focusOverlay);
 
+  const MIN_WALK_HEIGHT = 12;
+  const MAX_WALK_HEIGHT = 180;
+  const DEFAULT_WALK_HEIGHT = 64;
+
   let cameraMode = 'orbit'; // 'orbit' | 'walk'
+  let walkHeight = DEFAULT_WALK_HEIGHT;
   let yaw = 0;
   let pitch = 0;
   const walkKeys = { forward: false, backward: false, left: false, right: false, sprint: false };
   let lastLoopTime = performance.now();
+
+  function getWalkHeight() {
+    return walkHeight;
+  }
+
+  function setWalkHeight(heightInInches) {
+    const num = Number(heightInInches);
+    if (!Number.isFinite(num)) return walkHeight;
+    walkHeight = Math.max(MIN_WALK_HEIGHT, Math.min(MAX_WALK_HEIGHT, num));
+    if (cameraMode === 'walk') {
+      const E = getActiveFloorElevation();
+      camera.position.y = (E + walkHeight) * S;
+      updateCameraRotation();
+      render();
+    }
+    const notifyHeight = callbacks.onWalkHeightChange || api?.onWalkHeightChange;
+    notifyHeight?.(walkHeight);
+    return walkHeight;
+  }
 
   function initWalkAnglesFromCamera() {
     const dir = new THREE.Vector3();
@@ -224,9 +359,9 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
       clampWalkPosition(camera.position);
     }
 
-    // Height lock at (E + 64) * S relative to active floor
+    // Height lock at (E + walkHeight) * S relative to active floor
     const E = getActiveFloorElevation();
-    camera.position.y = (E + 64) * S;
+    camera.position.y = (E + walkHeight) * S;
 
     updateCameraRotation();
   }
@@ -251,17 +386,18 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
       camera.updateProjectionMatrix();
 
       const E = getActiveFloorElevation();
-      const eyeHeight = (E + 64) * S;
+      const walkY = (E + walkHeight) * S;
 
       if (options.roomId) {
         api.eyeLevel(options.roomId);
+        return;
       } else if (options.initPos) {
         camera.position.copy(options.initPos);
-        camera.position.y = eyeHeight;
+        camera.position.y = walkY;
         initWalkAnglesFromCamera();
         updateCameraRotation();
       } else {
-        camera.position.y = eyeHeight;
+        camera.position.y = walkY;
         initWalkAnglesFromCamera();
         updateCameraRotation();
       }
@@ -294,6 +430,9 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
   let active = false;
   let raf = 0;
   let framed = false;
+  let cachedHudParent = null;
+  let hudBadge = null;
+  let lastHudAttrText = null;
 
   async function fetchWithTimeout(url, timeoutMs = 8000) {
     const controller = new AbortController();
@@ -404,11 +543,11 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
   const plain = (color, rough = 0.85, extra = {}) =>
     new THREE.MeshStandardMaterial({ color, roughness: rough, metalness: 0, ...extra });
 
-  function proceduralTexture(finish, rx, ry) {
+  function getOrCreateTexture(finish, rx, ry, createFn) {
     const tileInches = finish.tileInches || 24;
     const key = `${finish.id}|${tileInches}|${rx.toFixed(2)}|${ry.toFixed(2)}`;
     if (texCache.has(key)) return texCache.get(key);
-    const t = new THREE.CanvasTexture(tileCanvasFor(finish));
+    const t = createFn();
     t.wrapS = t.wrapT = THREE.RepeatWrapping;
     t.repeat.set(rx, ry);
     t.colorSpace = THREE.SRGBColorSpace;
@@ -417,24 +556,19 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
     return t;
   }
 
+  function proceduralTexture(finish, rx, ry) {
+    return getOrCreateTexture(finish, rx, ry, () => new THREE.CanvasTexture(tileCanvasFor(finish)));
+  }
+
   function customTexture(finish, rx, ry) {
-    const tileInches = finish.tileInches || 24;
-    const key = `${finish.id}|${tileInches}|${rx.toFixed(2)}|${ry.toFixed(2)}`;
-    if (texCache.has(key)) return texCache.get(key);
-    let t;
     if (finish.dataUrl) {
-      t = loader.load(finish.dataUrl, () => {
-        render();
-      });
-      t.wrapS = t.wrapT = THREE.RepeatWrapping;
-      t.repeat.set(rx, ry);
-      t.colorSpace = THREE.SRGBColorSpace;
-      t.anisotropy = 8;
-    } else {
-      t = proceduralTexture(finish, rx, ry);
+      return getOrCreateTexture(finish, rx, ry, () =>
+        loader.load(finish.dataUrl, () => {
+          render();
+        })
+      );
     }
-    texCache.set(key, t);
-    return t;
+    return proceduralTexture(finish, rx, ry);
   }
 
   const preloader = new MaterialPreloader(loader);
@@ -632,13 +766,29 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
     m.receiveShadow = true;
     return m;
   };
+  const faceMats = (base, faceIdx, vis) => {
+    const arr = [base, base, base, base, base, base];
+    if (typeof faceIdx === 'number' && faceIdx >= 0 && faceIdx < 6) {
+      arr[faceIdx] = vis;
+    }
+    return arr;
+  };
 
-  function buildRoomShape(pts) {
+  function buildRoomShape(pts, room = null) {
     const shape = new THREE.Shape();
     if (!pts || pts.length < 3) return shape;
     shape.moveTo(pts[0].x * S, pts[0].y * S);
-    for (let i = 1; i < pts.length; i++) {
-      shape.lineTo(pts[i].x * S, pts[i].y * S);
+    for (let i = 0; i < pts.length; i++) {
+      const next = pts[(i + 1) % pts.length];
+      const bulge = room ? getWallBulge(room, i) : 0;
+      if (Math.abs(bulge) > 1e-9) {
+        const arcPts = tessellateArc(pts[i], next, bulge, 20);
+        for (let k = 1; k < arcPts.length; k++) {
+          shape.lineTo(arcPts[k].x * S, arcPts[k].y * S);
+        }
+      } else if (i < pts.length - 1) {
+        shape.lineTo(next.x * S, next.y * S);
+      }
     }
     shape.closePath();
     return shape;
@@ -648,8 +798,14 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
     const pts = getRoomPoints(room);
     const mesh = room.floorMesh;
     const n = pts.length;
-    if (!mesh || !Array.isArray(mesh.VertexZArray) || mesh.VertexZArray.length !== n) {
-      const shape = buildRoomShape(pts);
+    const hasCurvedWall = pts.some((_, idx) => Math.abs(getWallBulge(room, idx)) > 1e-9);
+    if (
+      hasCurvedWall ||
+      !mesh ||
+      !Array.isArray(mesh.VertexZArray) ||
+      mesh.VertexZArray.length !== n
+    ) {
+      const shape = buildRoomShape(pts, room);
       return new THREE.ExtrudeGeometry(shape, { depth: SLAB * S, bevelEnabled: false });
     }
 
@@ -735,6 +891,7 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
     const extrudeSettings = { depth: height, bevelEnabled: false };
     const geom = new THREE.ExtrudeGeometry(shape, extrudeSettings);
     geom.rotateX(Math.PI / 2);
+    geom.rotateX(-Math.PI / 2);
     const visMat = Array.isArray(material)
       ? material[0]
       : material.vis || material.base || material;
@@ -985,12 +1142,12 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
       p011.y * S,
       p011.z * S,
     ];
-    const idx = [
+    const triIndices = [
       0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4, 3, 7, 6, 3, 6, 2, 0, 4, 7, 0, 7, 3, 1,
       2, 6, 1, 6, 5,
     ];
     geom.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-    geom.setIndex(idx);
+    geom.setIndex(triIndices);
     geom.computeVertexNormals();
 
     const m = new THREE.Mesh(geom, material);
@@ -1003,6 +1160,8 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
     if (N >= 3) {
       const prevWall = (wallIndex - 1 + N) % N;
       const nextWall = (wallIndex + 1) % N;
+      const prevWall = (wallIdx - 1 + N) % N;
+      const nextWall = (wallIdx + 1) % N;
       const sPrev = wallSeg(room, prevWall);
       const sNext = wallSeg(room, nextWall);
 
@@ -1047,7 +1206,10 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
     const s = wallSeg(room, wall);
     const start = { x: s.ax, y: s.ay };
     const end = { x: s.ax + s.dx * len, y: s.ay + s.dy * len };
-    const arc = getArcParameters(start, end, bulge);
+    const pts = getRoomPoints(room);
+    const wIdx = resolveWallIndex(wall) % pts.length;
+    const effectiveBulge = pts.length === 4 && (wIdx === 2 || wIdx === 3) ? -bulge : bulge;
+    const arc = getArcParameters(start, end, effectiveBulge);
 
     if (arc.isLinear || Math.abs(t1 - t0) <= 0.01 || Math.abs(y1 - y0) <= 0.01) {
       addWallBox(group, room, wall, t0, t1, y0, y1, d0, d1, elev, mat);
@@ -1060,7 +1222,7 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
 
     let camDist = 20;
     if (camera && camera.position) {
-      const midPoint = pointOnArc(start, end, bulge, (u0 + u1) / 2);
+      const midPoint = pointOnArc(start, end, effectiveBulge, (u0 + u1) / 2);
       camDist = Math.hypot(camera.position.x - midPoint.x * S, camera.position.z - midPoint.y * S);
     }
     const maxSegLen = Math.max(2, Math.min(12, camDist * 0.5));
@@ -1077,7 +1239,7 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
 
     for (let k = 0; k <= N; k++) {
       const uk = u0 + (k / N) * (u1 - u0);
-      const pt = pointOnArc(start, end, bulge, uk);
+      const pt = pointOnArc(start, end, effectiveBulge, uk);
       const angle = arc.startAngle + uk * arc.sweepAngle;
       const nx = Math.cos(angle);
       const ny = Math.sin(angle);
@@ -1193,11 +1355,36 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
 
   // ---------------------------------------------------------------- scene build
   function levelElevations(state) {
-    const n = state.levels || 1;
+    if (state && Array.isArray(state.levelMetadata) && state.levelMetadata.length > 0) {
+      const elev = [];
+      for (const lvl of state.levelMetadata) {
+        if (lvl && typeof lvl.index === 'number') {
+          elev[lvl.index] =
+            typeof lvl.elevation === 'number' && !isNaN(lvl.elevation)
+              ? lvl.elevation
+              : lvl.index * 106;
+        }
+      }
+      for (const r of state.rooms || []) {
+        const l = lv(r);
+        if (elev[l] === undefined) {
+          elev[l] = l * 106;
+        }
+      }
+      return elev;
+    }
+    const n = Math.max(1, state?.levels || 1);
     const elev = [0];
     for (let l = 1; l < n; l++) {
-      const rs = state.rooms.filter((r) => lv(r) === l - 1);
-      elev.push(elev[l - 1] + (rs.length ? Math.max(...rs.map((r) => r.ceiling)) : 96) + SLAB);
+      const rs = (state?.rooms || []).filter((r) => lv(r) === l - 1);
+      const ceil = rs.length ? Math.max(...rs.map((r) => r.ceiling || 96)) : 96;
+      elev[l] = elev[l - 1] + ceil + SLAB;
+    }
+    const minRoomLevel = Math.min(0, ...(state?.rooms || []).map((r) => lv(r)));
+    for (let l = -1; l >= minRoomLevel; l--) {
+      const rs = (state?.rooms || []).filter((r) => lv(r) === l);
+      const ceil = rs.length ? Math.max(...rs.map((r) => r.ceiling || 96)) : 96;
+      elev[l] = (elev[l + 1] !== undefined ? elev[l + 1] : 0) - (ceil + SLAB);
     }
     return elev;
   }
@@ -1230,7 +1417,7 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
     const box = new THREE.Box3();
 
     for (const room of rooms) {
-      const e = elev[lv(room)];
+      const e = (elev[lv(room)] ?? 0) + (Number.isFinite(room.z) ? room.z : 0);
       const L = lv(room);
       const showWalls = opts.walls !== 'hidden';
       const wallH = opts.walls === 'cut' && L === cur ? Math.min(room.ceiling, 42) : room.ceiling;
@@ -1251,9 +1438,12 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
       activeKeys.add(slabKey);
       const ff = FLOOR_BY_ID[room.floor] || FLOOR_BY_ID.floor_oak;
       const pts = getRoomPoints(room);
-      const hasFloorMesh = room.floorMesh && Array.isArray(room.floorMesh.VertexZArray);
+      const hasCurvedSlab = pts.some((_, idx) => Math.abs(getWallBulge(room, idx)) > 1e-9);
+      const hasFloorMesh =
+        !hasCurvedSlab && room.floorMesh && Array.isArray(room.floorMesh.VertexZArray);
       const slabSig = JSON.stringify({
         pts,
+        bulges: room.bulges,
         floor: room.floor,
         hd: opts.hd,
         z: room.floorMesh?.VertexZArray,
@@ -1304,11 +1494,11 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
       if (opts.ceilings) {
         const ceilKey = `${room.id}:ceiling`;
         activeKeys.add(ceilKey);
-        const ceilSig = JSON.stringify({ pts, ceiling: room.ceiling });
+        const ceilSig = JSON.stringify({ pts, bulges: room.bulges, ceiling: room.ceiling });
         let ceilMesh = entityMap.get(ceilKey);
         if (!ceilMesh || ceilMesh.userData.sig !== ceilSig) {
           if (ceilMesh) disposeNode(ceilMesh);
-          const shape = buildRoomShape(pts);
+          const shape = buildRoomShape(pts, room);
           const geom = new THREE.ShapeGeometry(shape);
           ceilMesh = new THREE.Mesh(geom, plain('#f4f2ec', 0.95, { side: THREE.FrontSide }));
           ceilMesh.rotation.x = Math.PI / 2;
@@ -1322,7 +1512,7 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
 
       // Walls & Openings (keyed by `${room.id}:wall:${wall}`)
       if (showWalls) {
-        const wallKeys = pts.length === 4 ? WALLS : pts.map((_, i) => i);
+        const wallKeys = getRoomWallKeys(room);
         for (const wall of wallKeys) {
           const wallKey = `${room.id}:wall:${wall}`;
           activeKeys.add(wallKey);
@@ -1336,22 +1526,25 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
             const isDoor = o.kind === 'door' || OPENING_BY_ID[o.type]?.kind === 'door';
             return isDoor ? resolveDoorStyle(o) : null;
           });
-          const finishId = room.walls[wall] || room.walls[resolveWallIndex(wall)];
+          const finishId = getWallFinish(room, wall);
           let extFinId = room.cladding || room.exteriorCladding;
-          if (!extFinId && room.walls[wall] && WALL_BY_ID[room.walls[wall]]?.exterior) {
-            extFinId = room.walls[wall];
+          if (!extFinId && finishId && WALL_BY_ID[finishId]?.exterior) {
+            extFinId = finishId;
           }
-          const wallAssembly = resolveWallAssembly(
-            finishId,
-            extFinId,
-            room.wallAssemblyOverrides?.[wall]
-          );
+          const extFin = getCladdingMaterial(extFinId);
+          extFinId = extFin.id || extFinId || 'cladding_siding_white';
+          const resolvedOverrides = getWallAssemblyOverrides(room, wall);
+          const wallOverrides =
+            Object.keys(resolvedOverrides).length > 0 ? resolvedOverrides : null;
+          const wallAssembly = resolveWallAssembly(finishId, extFinId, resolvedOverrides);
           const wallSig = JSON.stringify({
             pts,
+            bulge: getWallBulge(room, wall),
             ceiling: room.ceiling,
             finish: finishId,
             cladding: extFinId,
             assembly: wallAssembly,
+            wallOverrides,
             uv: getWallUV(room, wall),
             e,
             wallH,
@@ -1408,13 +1601,19 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
           if (def && def.mount === 'wall') {
             const s = wallSeg(room, it.wall);
             const t = it.offset;
-            const y = def.shape === 'switch' ? 48 : 16;
-            const finishId = room.walls[it.wall] || room.walls[resolveWallIndex(it.wall)];
-            const extFinId = room.cladding || room.exteriorCladding;
+            const defaultWallZ = def.shape === 'switch' ? 48 : 16;
+            const y = Number.isFinite(it.z) ? it.z : defaultWallZ;
+            const finishId = getWallFinish(room, it.wall);
+            let extFinId = room.cladding || room.exteriorCladding;
+            if (!extFinId && finishId && WALL_BY_ID[finishId]?.exterior) {
+              extFinId = finishId;
+            }
+            const extFin = getCladdingMaterial(extFinId);
+            extFinId = extFin.id || extFinId || 'cladding_siding_white';
             const wAssembly = resolveWallAssembly(
               finishId,
               extFinId,
-              room.wallAssemblyOverrides?.[it.wall]
+              getWallAssemblyOverrides(room, it.wall)
             );
             const itemDepthOff = wAssembly.totalThickness / 2 + 0.3;
             itemNode.position.set(
@@ -1423,10 +1622,39 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
               (s.ay + s.dy * t + s.ny * itemDepthOff) * S
             );
           } else if (def && def.mount === 'ceiling') {
-            itemNode.position.set(it.x * S, (e + room.ceiling - 0.75) * S, it.y * S);
-          } else if (itemNode) {
-            itemNode.position.set(it.x * S, e * S, it.y * S);
+            const ceilZ = Number.isFinite(it.z) ? it.z : room.ceiling - 0.75;
+            itemNode.position.set(it.x * S, (e + ceilZ) * S, it.y * S);
             itemNode.rotation.y = (-(it.rot || 0) * Math.PI) / 180;
+            const sc =
+              typeof it.scale === 'number' && Number.isFinite(it.scale)
+                ? it.scale
+                : Number.isFinite(it.scale?.x)
+                  ? it.scale.x
+                  : 1;
+            itemNode.scale.set(sc, sc, sc);
+          } else if (itemNode) {
+            const floorZ = Number.isFinite(it.z) ? it.z : 0;
+            itemNode.position.set(it.x * S, (e + floorZ) * S, it.y * S);
+            itemNode.rotation.y = (-(it.rot || 0) * Math.PI) / 180;
+            const sx =
+              typeof it.scale === 'number' && Number.isFinite(it.scale)
+                ? it.scale
+                : Number.isFinite(it.scale?.x)
+                  ? it.scale.x
+                  : 1;
+            const sy =
+              typeof it.scale === 'number' && Number.isFinite(it.scale)
+                ? it.scale
+                : Number.isFinite(it.scale?.z)
+                  ? it.scale.z
+                  : sx;
+            const sz =
+              typeof it.scale === 'number' && Number.isFinite(it.scale)
+                ? it.scale
+                : Number.isFinite(it.scale?.y)
+                  ? it.scale.y
+                  : sx;
+            itemNode.scale.set(sx, sy, sz);
           }
         }
       }
@@ -1487,15 +1715,17 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
       const halfW = worldWidth / 2;
       const halfH = worldDepth / 2;
 
+      const verticalScale = grid.verticalScale ?? 1.0;
+      const unitToFeet = normalizeElevationUnit(grid.elevationUnit) === 'ft' ? 1.0 : 3.28084;
+
       for (let i = 0; i < vertCount; i++) {
         const lx = posAttr.getX(i);
         const ly = posAttr.getY(i);
         const u = (lx + halfW) / worldWidth;
         const v = (halfH - ly) / worldDepth;
 
-        let elev = grid.getElevationAt(u, v) * (grid.verticalScale ?? 1.0);
-        // Convert elevation in meters to 3D feet
-        const elevFeet = elev * 3.28084;
+        const elev = grid.getElevationAt(u, v);
+        const elevFeet = elev * verticalScale * unitToFeet;
         posAttr.setZ(i, elevFeet);
       }
       posAttr.needsUpdate = true;
@@ -1534,7 +1764,13 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
       frame();
       framed = true;
     }
+    if (cameraMode === 'walk') {
+      camera.position.y = (getActiveFloorElevation() + walkHeight) * S;
+      updateCameraRotation();
+    }
     updateFocusOverlay(selectedEntity);
+    const notifyScene = callbacks.onSceneUpdate || api?.onSceneUpdate;
+    notifyScene?.();
     render();
   }
 
@@ -1562,12 +1798,28 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
     } else if (entity.type === 'handle') {
       const state = getState();
       const elev = levelElevations(state);
-      const e = elev[lv(entity.room)] || 0;
+      const e = (elev[lv(entity.room)] || 0) + (Number.isFinite(entity.room.z) ? entity.room.z : 0);
       const handles = getConstraintHandles(entity.room);
       const h = handles.find((handle) => handle.id === entity.handleId);
       if (h) {
         focusOverlay.position.set(h.x * S, (e + 12) * S, h.y * S);
         focusOverlay.scale.set(1.5, 1.5, 1.5);
+        focusOverlay.visible = true;
+      } else {
+        focusOverlay.visible = false;
+      }
+    } else if (entity.type === 'room') {
+      const node = entityMap.get(`${entity.room.id}:slab`) || entityMap.get(entity.room.id);
+      if (node) {
+        const box3 = new THREE.Box3().setFromObject(node);
+        const size = box3.getSize(new THREE.Vector3());
+        const center = box3.getCenter(new THREE.Vector3());
+        focusOverlay.position.copy(center);
+        focusOverlay.scale.set(
+          Math.max(0.5, size.x + 0.2),
+          Math.max(0.5, size.y + 0.2),
+          Math.max(0.5, size.z + 0.2)
+        );
         focusOverlay.visible = true;
       } else {
         focusOverlay.visible = false;
@@ -1608,6 +1860,156 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
     return entities;
   }
 
+  function resolveLiveSelection() {
+    if (!selectedEntity) return null;
+    const state = getState();
+    const rooms = (state && state.rooms) || [];
+    if (selectedEntity.type === 'item') {
+      for (const room of rooms) {
+        const item = (room.items || []).find((it) => it.id === selectedEntity.id);
+        if (item) {
+          selectedEntity.room = room;
+          selectedEntity.item = item;
+          return selectedEntity;
+        }
+      }
+      selectedEntity = null;
+      return null;
+    }
+    if (selectedEntity.type === 'handle' || selectedEntity.type === 'room') {
+      const roomId = selectedEntity.room?.id || selectedEntity.id;
+      const room = rooms.find((r) => r.id === roomId);
+      if (room) {
+        selectedEntity.room = room;
+        return selectedEntity;
+      }
+      selectedEntity = null;
+      return null;
+    }
+    return selectedEntity;
+  }
+
+  function computeItemRoomBounds(room, item, rotOverride = undefined) {
+    const def = ITEM_BY_ID[item.type];
+    const ir = interior(room);
+    if (def?.mount === 'ceiling') {
+      const minX = ir.x + 6;
+      const maxX = Math.max(minX, ir.x + ir.w - 6);
+      const minY = ir.y + 6;
+      const maxY = Math.max(minY, ir.y + ir.h - 6);
+      return {
+        minX,
+        maxX,
+        minY,
+        maxY,
+        minZ: 0,
+        maxZ: Math.max(0, room.ceiling || 96),
+      };
+    }
+    const rot = rotOverride !== undefined ? rotOverride : item.rot || 0;
+    const fp = footprint({ x: 0, y: 0, rot }, def || { w: 0, d: 0 });
+    const minX = ir.x + fp.w / 2;
+    const maxX = Math.max(minX, ir.x + ir.w - fp.w / 2);
+    const minY = ir.y + fp.h / 2;
+    const maxY = Math.max(minY, ir.y + ir.h - fp.h / 2);
+    const maxZ = Math.max(0, (room.ceiling || 96) - (def?.h || 0));
+    return { minX, maxX, minY, maxY, minZ: 0, maxZ };
+  }
+
+  function getSelectedTransform() {
+    const live = resolveLiveSelection();
+    if (!live) return null;
+    if (live.type === 'item') {
+      const { item, room } = live;
+      const def = ITEM_BY_ID[item.type];
+      if (def?.mount === 'wall') {
+        const s = wallSeg(room, item.wall);
+        const wx = Math.round((s.ax + s.dx * item.offset) * 100) / 100;
+        const wy = Math.round((s.ay + s.dy * item.offset) * 100) / 100;
+        const defaultZ = def.shape === 'switch' ? 48 : 16;
+        return {
+          id: item.id,
+          type: 'item',
+          mount: 'wall',
+          label: live.label,
+          x: wx,
+          y: wy,
+          z: Number.isFinite(item.z) ? item.z : defaultZ,
+          rot: normalizeRotationDegrees(item.rot ?? 0, 0),
+        };
+      }
+      const defaultZ = def?.mount === 'ceiling' ? (room.ceiling || 96) - 0.75 : 0;
+      return {
+        id: item.id,
+        type: 'item',
+        mount: def?.mount || 'floor',
+        label: live.label,
+        x: Math.round((item.x ?? 0) * 100) / 100,
+        y: Math.round((item.y ?? 0) * 100) / 100,
+        z: Math.round((Number.isFinite(item.z) ? item.z : defaultZ) * 100) / 100,
+        rot: normalizeRotationDegrees(item.rot ?? 0, 0),
+      };
+    }
+    if (live.type === 'handle') {
+      const handles = getConstraintHandles(live.room);
+      const h = handles.find((hd) => hd.id === live.handleId) || handles[0];
+      return {
+        id: live.id,
+        type: 'handle',
+        label: live.label,
+        x: Math.round((h ? h.x : live.room.x) * 100) / 100,
+        y: Math.round((h ? h.y : live.room.y) * 100) / 100,
+        z: Math.round((Number.isFinite(live.room.z) ? live.room.z : 0) * 100) / 100,
+        rot: normalizeRotationDegrees(live.room.rot ?? 0, 0),
+      };
+    }
+    if (live.type === 'room') {
+      return {
+        id: live.room.id,
+        type: 'room',
+        label: live.label || live.room.name || 'Room',
+        x: Math.round((live.room.x ?? 0) * 100) / 100,
+        y: Math.round((live.room.y ?? 0) * 100) / 100,
+        z: Math.round((Number.isFinite(live.room.z) ? live.room.z : 0) * 100) / 100,
+        rot: normalizeRotationDegrees(live.room.rot ?? 0, 0),
+      };
+    }
+    return null;
+  }
+
+  function select3DEntity(targetIdOrEntity, options = {}) {
+    if (!targetIdOrEntity) {
+      clear3DSelection(options);
+      return null;
+    }
+    const targetId = typeof targetIdOrEntity === 'string' ? targetIdOrEntity : targetIdOrEntity.id;
+    const entities = getSelectableEntities();
+    let match = entities.find((e) => e.id === targetId);
+    if (!match) {
+      const state = getState();
+      const cur = getLevel();
+      const room = ((state && state.rooms) || []).find((r) => r.id === targetId && lv(r) === cur);
+      if (room) {
+        match = {
+          type: 'room',
+          id: room.id,
+          room,
+          label: room.name || 'Room',
+        };
+      }
+    }
+    if (!match) return null;
+
+    selectedEntity = match;
+    transformMode = selectedEntity.type === 'item' ? 'move' : 'resize';
+    updateFocusOverlay(selectedEntity);
+    render();
+    if (!options.silent) {
+      callbacks.onSelectionChange?.(selectedEntity);
+    }
+    return selectedEntity;
+  }
+
   function cycle3DSelection(dir = 1) {
     const entities = getSelectableEntities();
     if (!entities.length) {
@@ -1640,6 +2042,7 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
       const sizeText = fmtDimensionText(selectedEntity.room.w, selectedEntity.room.h);
       announce3DStateChange(`Selected ${selectedEntity.label}, Size ${sizeText}`);
     }
+    callbacks.onSelectionChange?.(selectedEntity);
     render();
     return selectedEntity;
   }
@@ -1653,64 +2056,235 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
     }
   }
 
-  function stepTransformSelected(dx = 0, dy = 0, options = {}) {
-    if (!selectedEntity) return false;
+  function setSelectedPosition(coords = {}, options = {}) {
+    const live = resolveLiveSelection();
+    if (!live) return null;
 
-    if (selectedEntity.type === 'item') {
-      const item = selectedEntity.item;
+    if (live.type === 'item') {
+      const { item, room } = live;
+      const def = ITEM_BY_ID[item.type];
+
+      if (def?.mount === 'wall') {
+        const s = wallSeg(room, item.wall);
+        const curX = s.ax + s.dx * item.offset;
+        const curY = s.ay + s.dy * item.offset;
+        const defaultZ = def.shape === 'switch' ? 48 : 16;
+        const curZ = Number.isFinite(item.z) ? item.z : defaultZ;
+
+        const nx = parseCoordinateInput(coords?.x, curX);
+        const ny = parseCoordinateInput(coords?.y, curY);
+        const nz = parseCoordinateInput(
+          coords?.z !== undefined ? coords.z : coords?.elevation,
+          curZ
+        );
+
+        const rawT = (nx - s.ax) * s.dx + (ny - s.ay) * s.dy;
+        const maxOff = Math.max(8, s.len - 8);
+        item.offset = Math.round(Math.max(8, Math.min(maxOff, rawT)) * 100) / 100;
+        item.z = Math.round(Math.max(0, Math.min(room.ceiling || 96, nz)) * 100) / 100;
+      } else {
+        const defaultZ = def?.mount === 'ceiling' ? (room.ceiling || 96) - 0.75 : 0;
+        const curZ = Number.isFinite(item.z) ? item.z : defaultZ;
+        const bounds =
+          options.bounds !== undefined ? options.bounds : computeItemRoomBounds(room, item);
+        const updated = transformGizmo.setPosition({ ...item, z: curZ }, coords, { bounds });
+        item.x = Math.round(updated.position.x * 100) / 100;
+        item.y = Math.round(updated.position.y * 100) / 100;
+        if (coords?.z !== undefined || coords?.elevation !== undefined || Number.isFinite(item.z)) {
+          item.z = Math.round(updated.position.z * 100) / 100;
+        }
+      }
+
+      reconcile();
+      updateFocusOverlay(live);
+      const stateSnapshot = getSelectedTransform();
+      const posX = fmtLenInches(stateSnapshot.x);
+      const posZ = fmtLenInches(stateSnapshot.y);
+      announce3DStateChange(
+        `Positioned ${live.label} at X ${posX}, Z ${posZ}, Elevation ${stateSnapshot.z}"`
+      );
+      if (!options.silent) {
+        callbacks.onTransformChange?.(live, 'position');
+      }
+      return stateSnapshot;
+    }
+
+    if (live.type === 'handle') {
+      const room = live.room;
+      const handles = getConstraintHandles(room);
+      const h = handles.find((hd) => hd.id === live.handleId) || handles[0];
+      const targetX = parseCoordinateInput(coords?.x, h ? h.x : room.x);
+      const targetY = parseCoordinateInput(coords?.y, h ? h.y : room.y);
+      const curZ = Number.isFinite(room.z) ? room.z : 0;
+      const targetZ = parseCoordinateInput(
+        coords?.z !== undefined ? coords.z : coords?.elevation,
+        curZ
+      );
+
+      const res = resizeRoomWithConstraints(
+        room,
+        live.handleId,
+        { x: targetX, y: targetY },
+        { snap: false, ...options }
+      );
+      room.x = res.rect.x;
+      room.y = res.rect.y;
+      room.w = res.rect.w;
+      room.h = res.rect.h;
+      if (coords?.z !== undefined || coords?.elevation !== undefined || Number.isFinite(room.z)) {
+        room.z = Math.round(targetZ * 100) / 100;
+      }
+      reconcile();
+      updateFocusOverlay(live);
+      const statusText = res.isValid ? 'Valid' : 'Invalid';
+      announce3DStateChange(
+        `${room.name} resized to ${res.dimensionText} (${Math.round(res.areaSqFt)} sq ft, ${statusText})`
+      );
+      if (!options.silent) {
+        callbacks.onTransformChange?.(live, 'position');
+      }
+      return getSelectedTransform();
+    }
+
+    if (live.type === 'room') {
+      const room = live.room;
+      const targetX = parseCoordinateInput(coords?.x, room.x ?? 0);
+      const targetY = parseCoordinateInput(coords?.y, room.y ?? 0);
+      const curZ = Number.isFinite(room.z) ? room.z : 0;
+      const targetZ = parseCoordinateInput(
+        coords?.z !== undefined ? coords.z : coords?.elevation,
+        curZ
+      );
+      moveRoom(room, targetX, targetY);
+      if (coords?.z !== undefined || coords?.elevation !== undefined || Number.isFinite(room.z)) {
+        room.z = Math.round(targetZ * 100) / 100;
+      }
+      reconcile();
+      updateFocusOverlay(live);
+      announce3DStateChange(
+        `Moved ${room.name} to X ${fmtLenInches(room.x)}, Z ${fmtLenInches(room.y)}`
+      );
+      if (!options.silent) {
+        callbacks.onTransformChange?.(live, 'position');
+      }
+      return getSelectedTransform();
+    }
+
+    return null;
+  }
+
+  function setSelectedRotation(angleDegrees, options = {}) {
+    const live = resolveLiveSelection();
+    if (!live) return null;
+
+    if (live.type === 'item') {
+      const { item, room } = live;
+      const def = ITEM_BY_ID[item.type];
+      const rotated = transformGizmo.setRotation(item, angleDegrees);
+      item.rot = rotated.rot;
+
+      if (def?.mount !== 'wall') {
+        const bounds =
+          options.bounds !== undefined
+            ? options.bounds
+            : computeItemRoomBounds(room, item, item.rot);
+        const clamped = transformGizmo.setPosition(
+          item,
+          { x: item.x, y: item.y, z: item.z ?? 0 },
+          { bounds }
+        );
+        item.x = Math.round(clamped.position.x * 100) / 100;
+        item.y = Math.round(clamped.position.y * 100) / 100;
+      }
+
+      reconcile();
+      updateFocusOverlay(live);
+      announce3DStateChange(`Rotated ${live.label} to ${item.rot}°`);
+      if (!options.silent) {
+        callbacks.onTransformChange?.(live, 'rotation');
+      }
+      return getSelectedTransform();
+    }
+
+    if (live.type === 'room' || live.type === 'handle') {
+      const room = live.room;
+      room.rot = normalizeRotationDegrees(angleDegrees, room.rot ?? 0);
+      reconcile();
+      updateFocusOverlay(live);
+      announce3DStateChange(`Rotated ${room.name} to ${room.rot}°`);
+      if (!options.silent) {
+        callbacks.onTransformChange?.(live, 'rotation');
+      }
+      return getSelectedTransform();
+    }
+
+    return null;
+  }
+
+  function stepTransformSelected(dx = 0, dy = 0, options = {}) {
+    const live = resolveLiveSelection();
+    if (!live) return false;
+
+    if (live.type === 'item') {
+      const item = live.item;
       if (transformMode === 'rotate') {
         const deltaDeg = dx !== 0 ? (dx > 0 ? 15 : -15) : dy !== 0 ? (dy > 0 ? 15 : -15) : 15;
         const result = transformGizmo.stepRotate(item, deltaDeg);
         const newRot = Math.round(((result.rotation * 180) / Math.PI) % 360);
         item.rot = newRot < 0 ? newRot + 360 : newRot;
         reconcile();
-        updateFocusOverlay(selectedEntity);
-        announce3DStateChange(`Rotated ${selectedEntity.label} to ${item.rot}°`);
+        updateFocusOverlay(live);
+        announce3DStateChange(`Rotated ${live.label} to ${item.rot}°`);
       } else if (transformMode === 'scale') {
         const factor = dy < 0 || dx > 0 ? 1.1 : 0.9;
         const result = transformGizmo.stepScale(item, factor);
         item.scale = result.scale.x;
         reconcile();
-        updateFocusOverlay(selectedEntity);
-        announce3DStateChange(`Scaled ${selectedEntity.label}`);
+        updateFocusOverlay(live);
+        announce3DStateChange(`Scaled ${live.label}`);
       } else {
         // Move mode
         const result = transformGizmo.stepMove(item, dx, dy);
         item.x = Math.round(result.position.x);
         item.y = Math.round(result.position.y);
         reconcile();
-        updateFocusOverlay(selectedEntity);
+        updateFocusOverlay(live);
 
         const dirName = dx > 0 ? 'right' : dx < 0 ? 'left' : dy > 0 ? 'down' : 'up';
         const posX = fmtLenInches(item.x);
         const posZ = fmtLenInches(item.y);
-        announce3DStateChange(`Moved ${selectedEntity.label} ${dirName} to X ${posX}, Z ${posZ}`);
+        announce3DStateChange(`Moved ${live.label} ${dirName} to X ${posX}, Z ${posZ}`);
       }
+      callbacks.onTransformChange?.(live, transformMode);
       return true;
-    } else if (selectedEntity.type === 'handle') {
-      const room = selectedEntity.room;
-      const res = stepResize(room, selectedEntity.handleId, dx, dy, options);
+    } else if (live.type === 'handle') {
+      const room = live.room;
+      const res = stepResize(room, live.handleId, dx, dy, options);
       room.x = res.rect.x;
       room.y = res.rect.y;
       room.w = res.rect.w;
       room.h = res.rect.h;
       reconcile();
-      updateFocusOverlay(selectedEntity);
+      updateFocusOverlay(live);
       const statusText = res.isValid ? 'Valid' : 'Invalid';
       announce3DStateChange(
         `${room.name} resized to ${res.dimensionText} (${Math.round(res.areaSqFt)} sq ft, ${statusText})`
       );
+      callbacks.onTransformChange?.(live, 'resize');
       return true;
     }
     return false;
   }
 
-  function clear3DSelection() {
+  function clear3DSelection(options = {}) {
     if (!selectedEntity) return;
     selectedEntity = null;
     transformMode = 'none';
     updateFocusOverlay(null);
     announce3DStateChange('Deselected 3D object.');
+    if (!options.silent) {
+      callbacks.onSelectionChange?.(null);
+    }
     render();
   }
 
@@ -1728,7 +2302,7 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
 
   function buildWall(group, state, room, wall, e, H) {
     const len = wallLength(room, wall);
-    const finishId = room.walls[wall] || room.walls[resolveWallIndex(wall)];
+    const finishId = getWallFinish(room, wall);
     const fin = WALL_BY_ID[finishId] || WALL_BY_ID.paint_white;
     const wallUV = getWallUV(room, wall);
     const base = plain('#efece4', 0.9);
@@ -1740,24 +2314,18 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
     });
 
     let extFinId = room.cladding || room.exteriorCladding;
-    if (!extFinId && room.walls[wall] && WALL_BY_ID[room.walls[wall]]?.exterior) {
-      extFinId = room.walls[wall];
+    if (!extFinId && finishId && WALL_BY_ID[finishId]?.exterior) {
+      extFinId = finishId;
     }
     const extFin = getCladdingMaterial(extFinId);
     extFinId = extFin.id || extFinId || 'cladding_siding_white';
     const sidingMat = finishMaterial(extFin, len, room.ceiling, extFinId, 0.85);
 
-    const wallOverrides = room.wallAssemblyOverrides?.[wall];
+    const wallOverrides = getWallAssemblyOverrides(room, wall);
     const assembly = resolveWallAssembly(finishId, extFinId, wallOverrides);
     const wallThick = assembly.totalThickness;
 
-    const wallIndex = WALLS.indexOf(wall);
-    let bulge = 0;
-    if (room.bulges) {
-      if (typeof room.bulges[wall] === 'number') bulge = room.bulges[wall];
-      else if (Array.isArray(room.bulges) && typeof room.bulges[wallIndex] === 'number')
-        bulge = room.bulges[wallIndex];
-    }
+    const bulge = getWallBulge(room, wall);
 
     // Exterior shell interval calculation (where nothing is behind the wall)
     let ext;
@@ -1801,7 +2369,7 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
       const studD0 = studD1 - assembly.studDepth;
       currDepth = studD0;
       if (assembly.studDepth > 0) {
-        const studMat = plain('#c2a679', 0.7);
+        const studMat = getLayerMaterial('stud', '#c2a679', 0.7);
         addExtrudedWallSegment(group, room, wall, 0, len, 0, H, studD0, studD1, e, studMat, cuts);
       }
 
@@ -1810,7 +2378,7 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
       const sheathingD0 = sheathingD1 - assembly.sheathingThickness;
       currDepth = sheathingD0;
       if (assembly.sheathingThickness > 0) {
-        const sheathingMat = plain('#b89768', 0.8);
+        const sheathingMat = getLayerMaterial('sheathing', '#b89768', 0.8);
         for (const [a, b] of ext)
           addExtrudedWallSegment(
             group,
@@ -1833,7 +2401,7 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
       const airGapD0 = airGapD1 - assembly.airGapThickness;
       currDepth = airGapD0;
       if (assembly.airGapThickness > 0) {
-        const airGapMat = plain('#2a2a2a', 0.9);
+        const airGapMat = getLayerMaterial('air_gap', '#2a2a2a', 0.9);
         for (const [a, b] of ext)
           addExtrudedWallSegment(
             group,
@@ -1956,29 +2524,34 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
     return m;
   }
 
+  function getLayerMaterial(type, colorHex, roughness = 0.8) {
+    const key = `layer:${type}:${colorHex}:${roughness}`;
+    if (matCache.has(key)) return matCache.get(key);
+    const m = plain(colorHex, roughness);
+    matCache.set(key, m);
+    return m;
+  }
+
   function placeInWall(room, wall, t, y, depth, elev, mesh) {
-    const wallIndex = WALLS.indexOf(wall);
-    let bulge = 0;
-    if (room.bulges) {
-      if (typeof room.bulges[wall] === 'number') bulge = room.bulges[wall];
-      else if (Array.isArray(room.bulges) && typeof room.bulges[wallIndex] === 'number')
-        bulge = room.bulges[wallIndex];
-    }
+    const bulge = getWallBulge(room, wall);
 
     if (bulge) {
       const len = wallLength(room, wall);
       const s = wallSeg(room, wall);
       const start = { x: s.ax, y: s.ay };
       const end = { x: s.ax + s.dx * len, y: s.ay + s.dy * len };
-      const arc = getArcParameters(start, end, bulge);
+      const pts = getRoomPoints(room);
+      const wIdx = resolveWallIndex(wall) % pts.length;
+      const effectiveBulge = pts.length === 4 && (wIdx === 2 || wIdx === 3) ? -bulge : bulge;
+      const arc = getArcParameters(start, end, effectiveBulge);
       const u = t / len;
-      const pt = pointOnArc(start, end, bulge, u);
+      const pt = pointOnArc(start, end, effectiveBulge, u);
       const angle = arc.startAngle + u * arc.sweepAngle;
       const nx = Math.cos(angle);
       const ny = Math.sin(angle);
 
       mesh.position.set((pt.x + depth * nx) * S, (elev + y) * S, (pt.y + depth * ny) * S);
-      const tangentAngle = angle + (Math.PI / 2) * Math.sign(bulge);
+      const tangentAngle = angle + (Math.PI / 2) * Math.sign(effectiveBulge);
       mesh.rotation.y = -tangentAngle;
       return mesh;
     }
@@ -2076,12 +2649,26 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
     if (def.mount === 'wall') {
       const s = wallSeg(room, it.wall);
       const t = it.offset;
-      const y = def.shape === 'switch' ? 48 : 16;
+      const defaultWallZ = def.shape === 'switch' ? 48 : 16;
+      const y = Number.isFinite(it.z) ? it.z : defaultWallZ;
+      const finishId = getWallFinish(room, it.wall);
+      let extFinId = room.cladding || room.exteriorCladding;
+      if (!extFinId && finishId && WALL_BY_ID[finishId]?.exterior) {
+        extFinId = finishId;
+      }
+      const extFin = getCladdingMaterial(extFinId);
+      extFinId = extFin.id || extFinId || 'cladding_siding_white';
+      const wAssembly = resolveWallAssembly(
+        finishId,
+        extFinId,
+        getWallAssemblyOverrides(room, it.wall)
+      );
+      const itemDepthOff = wAssembly.totalThickness / 2 + 0.3;
       const m = wallAlignedBox(room, it.wall, 2.8, 4.5, 0.6, plain('#f5f3ee', 0.5));
       m.position.set(
-        (s.ax + s.dx * t + s.nx * (WT / 2 + 0.3)) * S,
+        (s.ax + s.dx * t + s.nx * itemDepthOff) * S,
         (e + y) * S,
-        (s.ay + s.dy * t + s.ny * (WT / 2 + 0.3)) * S
+        (s.ay + s.dy * t + s.ny * itemDepthOff) * S
       );
       return m;
     }
@@ -2096,7 +2683,16 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
           roughness: 0.5,
         })
       );
-      m.position.set(it.x * S, (e + room.ceiling - 0.75) * S, it.y * S);
+      const ceilZ = Number.isFinite(it.z) ? it.z : room.ceiling - 0.75;
+      m.position.set(it.x * S, (e + ceilZ) * S, it.y * S);
+      m.rotation.y = (-(it.rot || 0) * Math.PI) / 180;
+      const sc =
+        typeof it.scale === 'number' && Number.isFinite(it.scale)
+          ? it.scale
+          : Number.isFinite(it.scale?.x)
+            ? it.scale.x
+            : 1;
+      if (sc !== 1) m.scale.set(sc, sc, sc);
       return m;
     }
     const w = def.w;
@@ -2208,8 +2804,28 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
       default:
         add(w, h, d, c, 0, 0, 0, 0.55);
     }
-    g.position.set(it.x * S, e * S, it.y * S);
+    const floorZ = Number.isFinite(it.z) ? it.z : 0;
+    g.position.set(it.x * S, (e + floorZ) * S, it.y * S);
     g.rotation.y = (-(it.rot || 0) * Math.PI) / 180;
+    const sx =
+      typeof it.scale === 'number' && Number.isFinite(it.scale)
+        ? it.scale
+        : Number.isFinite(it.scale?.x)
+          ? it.scale.x
+          : 1;
+    const sy =
+      typeof it.scale === 'number' && Number.isFinite(it.scale)
+        ? it.scale
+        : Number.isFinite(it.scale?.z)
+          ? it.scale.z
+          : sx;
+    const sz =
+      typeof it.scale === 'number' && Number.isFinite(it.scale)
+        ? it.scale
+        : Number.isFinite(it.scale?.y)
+          ? it.scale.y
+          : sx;
+    if (sx !== 1 || sy !== 1 || sz !== 1) g.scale.set(sx, sy, sz);
     return g;
   }
 
@@ -2246,13 +2862,18 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
       ? hit.face.normal.clone().transformDirection(hit.object.matrixWorld).normalize()
       : new THREE.Vector3(0, 1, 0);
 
+    let entityNode = hit.object;
+    while (entityNode && !entityNode.userData?.entityType) {
+      entityNode = entityNode.parent;
+    }
+
     return {
       point3D: { x: hit.point.x, y: hit.point.y, z: hit.point.z },
       pointInches: { x: hit.point.x * 12, y: hit.point.y * 12, z: hit.point.z * 12 },
       normal: { x: faceNormal.x, y: faceNormal.y, z: faceNormal.z },
       distance: hit.distance,
       object: hit.object,
-      userData: hit.object.userData || hit.object.parent?.userData || {},
+      userData: entityNode?.userData || hit.object.userData || {},
     };
   }
 
@@ -2265,7 +2886,7 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
     const edges = [];
 
     for (const room of rooms) {
-      const e = elev[lv(room)];
+      const e = (elev[lv(room)] ?? 0) + (Number.isFinite(room.z) ? room.z : 0);
       const pts = getRoomPoints(room);
       for (let i = 0; i < pts.length; i++) {
         const p1 = pts[i];
@@ -2292,7 +2913,8 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
       }
 
       for (const it of room.items || []) {
-        vertices.push({ x: it.x, y: e, z: it.y, id: it.id, label: it.type });
+        const itemZ = Number.isFinite(it.z) ? it.z : 0;
+        vertices.push({ x: it.x, y: e + itemZ, z: it.y, id: it.id, label: it.type });
       }
     }
 
@@ -2396,6 +3018,9 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
   function get3DAttributionText() {
     const state = getState ? getState() : null;
     const parts = [];
+    const pushPart = (text) => {
+      if (text && !parts.includes(text)) parts.push(text);
+    };
 
     // Ground plane map / background layer
     if (state && state.background && state.background.visible !== false) {
@@ -2409,50 +3034,106 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
       if (bgAttr && bg.licenseUrl && !bgAttr.includes(bg.licenseUrl)) {
         bgAttr += ` (${bg.licenseUrl})`;
       }
-      if (bgAttr) parts.push(bgAttr);
+      if (bgAttr) pushPart(bgAttr);
+    }
+
+    // Vector parcels / site footprint layer
+    if (
+      state &&
+      state.site &&
+      ((Array.isArray(state.site.features) && state.site.features.length > 0) ||
+        (Array.isArray(state.site.segments) && state.site.segments.length > 0))
+    ) {
+      const site = state.site;
+      let siteAttr = site.attributionText || (site.provider ? `Parcels © ${site.provider}` : '');
+      if (siteAttr && site.licenseUrl && !siteAttr.includes(site.licenseUrl)) {
+        siteAttr += ` (${site.licenseUrl})`;
+      }
+      if (siteAttr) pushPart(siteAttr);
+    }
+
+    // Terrain / elevation mesh layer
+    if (state && state.elevationGrid && state.elevationGrid.visible !== false) {
+      const elev = state.elevationGrid;
+      let elevAttr = elev.attributionText || (elev.provider ? `Elevation © ${elev.provider}` : '');
+      if (elevAttr && elev.licenseUrl && !elevAttr.includes(elev.licenseUrl)) {
+        elevAttr += ` (${elev.licenseUrl})`;
+      }
+      if (elevAttr) pushPart(elevAttr);
     }
 
     // HDRI environment
     if (opts.env && opts.env !== 'studio') {
       const hdriDef = HDRI_ENVS.find((e) => e.id === opts.env);
       const hdriName = hdriDef ? hdriDef.name : opts.env;
-      parts.push(`HDRI Sky: ${hdriName} (CC0 Poly Haven)`);
+      pushPart(`HDRI Sky: ${hdriName} (CC0 Poly Haven)`);
     }
 
     // HD PBR textures
     if (opts.hd) {
-      parts.push('HD Textures © Poly Haven (CC0)');
+      pushPart('HD Textures © Poly Haven (CC0)');
     }
 
     return parts.join(' | ');
   }
 
+  function isHudBadgeAttached(badge, parent) {
+    if (!badge || !parent || parent !== cachedHudParent) return false;
+    if (badge.parentElement !== undefined) return badge.parentElement === parent;
+    if (typeof parent.contains === 'function') return parent.contains(badge);
+    if (badge.isConnected === false) return false;
+    return true;
+  }
+
   function updateHudAttribution() {
     if (typeof document === 'undefined') return;
+    const parent = canvas?.parentElement || null;
+    if (!parent) {
+      cachedHudParent = null;
+      hudBadge = null;
+      lastHudAttrText = null;
+      return;
+    }
+
+    if (parent !== cachedHudParent || (hudBadge && !isHudBadgeAttached(hudBadge, parent))) {
+      cachedHudParent = parent;
+      hudBadge = null;
+      lastHudAttrText = null;
+    }
+
     const attrText = get3DAttributionText();
-    let hudBadge = canvas?.parentElement?.querySelector('.scene3d-hud-attribution');
+    if (attrText === lastHudAttrText) return;
+
+    if (!hudBadge && typeof parent.querySelector === 'function') {
+      hudBadge = parent.querySelector('.scene3d-hud-attribution');
+    }
+
     if (attrText) {
-      if (!hudBadge && canvas?.parentElement) {
+      if (!hudBadge && typeof document.createElement === 'function') {
         hudBadge = document.createElement('div');
         hudBadge.className = 'scene3d-hud-attribution';
-        hudBadge.style.cssText =
-          'position:absolute; bottom:12px; right:12px; pointer-events:none; z-index:15; background:rgba(15, 23, 42, 0.88); color:#f8fafc; padding:5px 10px; border-radius:4px; font-size:11px; font-family:sans-serif; backdrop-filter:blur(4px); border:1px solid rgba(255,255,255,0.25); box-shadow:0 2px 6px rgba(0,0,0,0.3);';
         try {
-          if (getComputedStyle(canvas.parentElement).position === 'static') {
-            canvas.parentElement.style.position = 'relative';
+          if (getComputedStyle(parent).position === 'static') {
+            parent.style.position = 'relative';
           }
         } catch {
           // ignore computed style check error in headless environments
         }
-        canvas.parentElement.appendChild(hudBadge);
+        parent.appendChild(hudBadge);
       }
       if (hudBadge) {
-        hudBadge.style.display = 'block';
+        if (hudBadge.style.display !== 'block') {
+          hudBadge.style.display = 'block';
+        }
         hudBadge.textContent = attrText;
       }
     } else if (hudBadge) {
-      hudBadge.style.display = 'none';
+      if (hudBadge.style.display !== 'none') {
+        hudBadge.style.display = 'none';
+      }
     }
+
+    lastHudAttrText = attrText;
   }
 
   function render() {
@@ -2484,9 +3165,13 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
     preloader,
     announce3DStateChange,
     cycle3DSelection,
-    getSelected3DEntity: () => selectedEntity,
+    select3DEntity,
+    getSelected3DEntity: () => resolveLiveSelection(),
+    getSelectedTransform,
     getTransformMode: () => transformMode,
     set3DTransformMode,
+    setSelectedPosition,
+    setSelectedRotation,
     stepTransformSelected,
     clear3DSelection,
     updateFocusOverlay,
@@ -2494,6 +3179,7 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
       return preloader.preload(finishIds || Object.keys(HD_MATERIALS));
     },
     scene,
+    camera,
     world,
     callbacks,
     walkKeys,
@@ -2506,12 +3192,16 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
     getCameraMode: () => cameraMode,
     setCameraMode,
     toggleCameraMode,
+    getWalkHeight,
+    setWalkHeight,
     lookWalkBy,
     updateWalkMovement,
     onError: callbacks.onError,
     onEnvChange: callbacks.onEnvChange,
     onHDChange: callbacks.onHDChange,
     onCameraModeChange: callbacks.onCameraModeChange,
+    onWalkHeightChange: callbacks.onWalkHeightChange,
+    onSceneUpdate: callbacks.onSceneUpdate,
     show() {
       active = true;
       resize();
@@ -2588,10 +3278,11 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
       const pz = long ? cy : ir.y + 14;
 
       cameraMode = 'walk';
+      walkHeight = DEFAULT_WALK_HEIGHT;
       controls.enabled = false;
       camera.fov = 70;
       camera.updateProjectionMatrix();
-      camera.position.set(px * S, (e + 64) * S, pz * S);
+      camera.position.set(px * S, (e + walkHeight) * S, pz * S);
 
       const targetX = (long ? cx + 40 : cx) * S;
       const targetZ = (long ? cy : cy + 40) * S;
@@ -2602,6 +3293,8 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
       pitch = 0;
       updateCameraRotation();
 
+      const notifyHeight = callbacks.onWalkHeightChange || api?.onWalkHeightChange;
+      notifyHeight?.(walkHeight);
       const notifyMode = callbacks.onCameraModeChange || api?.onCameraModeChange;
       notifyMode?.(cameraMode);
 
@@ -2682,6 +3375,9 @@ export function createScene3D(canvas, getState, getLevel, callbacks = {}) {
     destroy() {
       active = false;
       cancelAnimationFrame(raf);
+      cachedHudParent = null;
+      hudBadge = null;
+      lastHudAttrText = null;
       if (typeof unsubscribe === 'function') {
         unsubscribe();
       }

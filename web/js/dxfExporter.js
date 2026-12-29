@@ -11,6 +11,123 @@ import {
   footprint,
 } from './geometry.js';
 import { OPENING_BY_ID, ITEM_BY_ID } from './catalog.js';
+import { computeMarchingSquares } from './elevationEngine.js';
+
+/**
+ * Stitches marching squares disconnected line segments into continuous polyline chains.
+ */
+function stitchSegmentsToPolylines(lines) {
+  const n = lines ? lines.length : 0;
+  if (n === 0) return [];
+
+  const EPS_SQ = 1e-8;
+  const INV_CELL = 10000;
+  const grid = new Map();
+
+  const addEndpoint = (x, y, ref) => {
+    const cx = Math.floor(x * INV_CELL);
+    const cy = Math.floor(y * INV_CELL);
+    let row = grid.get(cx);
+    if (!row) {
+      row = new Map();
+      grid.set(cx, row);
+    }
+    let bucket = row.get(cy);
+    if (!bucket) {
+      bucket = [];
+      row.set(cy, bucket);
+    }
+    bucket.push(ref);
+  };
+
+  for (let i = 0; i < n; i++) {
+    const seg = lines[i];
+    addEndpoint(seg.x1, seg.y1, i * 2);
+    addEndpoint(seg.x2, seg.y2, i * 2 + 1);
+  }
+
+  const used = new Uint8Array(n);
+  const findNext = (x, y) => {
+    const cx = Math.floor(x * INV_CELL);
+    const cy = Math.floor(y * INV_CELL);
+    for (let dx = -1; dx <= 1; dx++) {
+      const row = grid.get(cx + dx);
+      if (!row) continue;
+      for (let dy = -1; dy <= 1; dy++) {
+        const bucket = row.get(cy + dy);
+        if (!bucket) continue;
+        for (let k = 0; k < bucket.length; k++) {
+          const ref = bucket[k];
+          const idx = ref >>> 1;
+          if (used[idx]) continue;
+          const seg = lines[idx];
+          const isEnd2 = (ref & 1) === 1;
+          const sx = isEnd2 ? seg.x2 : seg.x1;
+          const sy = isEnd2 ? seg.y2 : seg.y1;
+          const ddx = x - sx;
+          const ddy = y - sy;
+          if (ddx * ddx + ddy * ddy < EPS_SQ) {
+            used[idx] = 1;
+            return isEnd2 ? { x: seg.x1, y: seg.y1 } : { x: seg.x2, y: seg.y2 };
+          }
+        }
+      }
+    }
+    return null;
+  };
+
+  const polylines = [];
+
+  for (let startIdx = n - 1; startIdx >= 0; startIdx--) {
+    if (used[startIdx]) continue;
+    used[startIdx] = 1;
+    const first = lines[startIdx];
+    const headPts = [];
+    const tailPts = [
+      { x: first.x1, y: first.y1 },
+      { x: first.x2, y: first.y2 },
+    ];
+
+    let tail = tailPts[1];
+    for (;;) {
+      const next = findNext(tail.x, tail.y);
+      if (!next) break;
+      tailPts.push(next);
+      tail = next;
+    }
+
+    let head = tailPts[0];
+    for (;;) {
+      const prev = findNext(head.x, head.y);
+      if (!prev) break;
+      headPts.push(prev);
+      head = prev;
+    }
+
+    let pts;
+    if (headPts.length > 0) {
+      headPts.reverse();
+      pts = headPts.concat(tailPts);
+    } else {
+      pts = tailPts;
+    }
+
+    let isClosed = false;
+    if (pts.length > 2) {
+      const h = pts[0];
+      const t = pts[pts.length - 1];
+      const ddx = h.x - t.x;
+      const ddy = h.y - t.y;
+      if (ddx * ddx + ddy * ddy < EPS_SQ) {
+        isClosed = true;
+        pts.pop();
+      }
+    }
+    polylines.push({ pts, isClosed });
+  }
+
+  return polylines;
+}
 
 /**
  * Escaped string helper for DXF TEXT entities.
@@ -91,6 +208,76 @@ export function exportDXF(doc, options = {}) {
     }
   }
 
+  const sitePolylines = [];
+  const coveredSiteRingIds = new Set();
+  if (doc?.site?.segments && Array.isArray(doc.site.segments)) {
+    for (const seg of doc.site.segments) {
+      if (!seg) continue;
+      const pts =
+        Array.isArray(seg.pts) && seg.pts.length >= 2
+          ? seg.pts
+          : seg.p1 && seg.p2
+            ? [seg.p1, seg.p2]
+            : null;
+      if (pts) {
+        sitePolylines.push({ pts, closed: false });
+        if (seg.ringId) coveredSiteRingIds.add(seg.ringId);
+      }
+    }
+  }
+  if (doc?.site?.features && Array.isArray(doc.site.features)) {
+    for (const feat of doc.site.features) {
+      if (!feat || coveredSiteRingIds.has(feat.id)) continue;
+      if (Array.isArray(feat.points) && feat.points.length >= 2) {
+        const isClosed = feat.geometry?.type === 'Polygon';
+        sitePolylines.push({ pts: feat.points, closed: isClosed });
+        if (feat.id) coveredSiteRingIds.add(feat.id);
+      }
+    }
+  }
+  if (doc?.site?.layers && Array.isArray(doc.site.layers)) {
+    for (const layer of doc.site.layers) {
+      if (!layer || layer.type === 'gisSetbackBuffer' || coveredSiteRingIds.has(layer.id)) continue;
+      if (Array.isArray(layer.points) && layer.points.length >= 2) {
+        sitePolylines.push({ pts: layer.points, closed: layer.closed === true });
+      }
+    }
+  }
+
+  for (const poly of sitePolylines) {
+    for (const p of poly.pts) {
+      const x = p.x * unitFactor;
+      const y = p.y * unitFactor;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+  }
+
+  let contours = [];
+  const elevationGrid = doc?.elevationGrid;
+  const hasElevation = elevationGrid && elevationGrid.visible !== false;
+  if (hasElevation) {
+    contours = computeMarchingSquares(elevationGrid);
+    for (const c of contours) {
+      for (const line of c.lines || []) {
+        const x1 = line.x1 * unitFactor;
+        const y1 = line.y1 * unitFactor;
+        const x2 = line.x2 * unitFactor;
+        const y2 = line.y2 * unitFactor;
+        if (x1 < minX) minX = x1;
+        if (x1 > maxX) maxX = x1;
+        if (y1 < minY) minY = y1;
+        if (y1 > maxY) maxY = y1;
+        if (x2 < minX) minX = x2;
+        if (x2 > maxX) maxX = x2;
+        if (y2 < minY) minY = y2;
+        if (y2 > maxY) maxY = y2;
+      }
+    }
+  }
+
   if (!isFinite(minX)) {
     minX = 0;
     minY = 0;
@@ -109,6 +296,41 @@ export function exportDXF(doc, options = {}) {
   // ------------------------------------------------------------- 1. HEADER
   push(0, 'SECTION');
   push(2, 'HEADER');
+
+  if (doc?.crs) {
+    const crs = doc.crs;
+    const origin = crs.origin || {};
+    const originLon =
+      origin.longitude !== undefined
+        ? origin.longitude
+        : origin.lon !== undefined
+          ? origin.lon
+          : Array.isArray(origin)
+            ? origin[0]
+            : 0;
+    const originLat =
+      origin.latitude !== undefined
+        ? origin.latitude
+        : origin.lat !== undefined
+          ? origin.lat
+          : Array.isArray(origin)
+            ? origin[1]
+            : 0;
+    const crsUnits = crs.units || units;
+
+    if (crs.epsg !== undefined) {
+      push(999, `GEOSPATIAL_CRS_EPSG: ${String(crs.epsg).replace(/[\r\n]+/g, ' ')}`);
+    }
+    if (crs.proj4 !== undefined) {
+      push(999, `GEOSPATIAL_CRS_PROJ4: ${String(crs.proj4).replace(/[\r\n]+/g, ' ')}`);
+    }
+    if (crs.wkt !== undefined) {
+      push(999, `GEOSPATIAL_CRS_WKT: ${String(crs.wkt).replace(/[\r\n]+/g, ' ')}`);
+    }
+    push(999, `GEOSPATIAL_ORIGIN_LON: ${originLon}`);
+    push(999, `GEOSPATIAL_ORIGIN_LAT: ${originLat}`);
+    push(999, `GEOSPATIAL_UNITS: ${crsUnits}`);
+  }
 
   push(9, '$ACADVER');
   push(1, 'AC1015');
@@ -156,6 +378,9 @@ export function exportDXF(doc, options = {}) {
     { name: 'A-FURN', color: 3 }, // Green
     { name: 'A-AREA-POLY', color: 5 }, // Blue
     { name: 'A-ANNO-TEXT', color: 1 }, // Red
+    { name: 'C-TOPO-MAJR', color: 30 }, // Orange-Brown
+    { name: 'C-TOPO-MINR', color: 34 }, // Light Brown
+    { name: 'C-TOPO-TEXT', color: 6 }, // Magenta
   ];
 
   push(0, 'TABLE');
@@ -398,17 +623,70 @@ export function exportDXF(doc, options = {}) {
     push(31, '0.0');
   }
 
-  // 4g. Export GIS site polylines if present on A-AREA-POLY or A-WALL-STRC
-  if (doc?.site?.segments && Array.isArray(doc.site.segments)) {
-    for (const seg of doc.site.segments) {
-      if (seg.pts && seg.pts.length >= 2) {
+  // 4g. Export GIS site polylines if present on A-AREA-POLY
+  for (const poly of sitePolylines) {
+    if (poly.pts && poly.pts.length >= 2) {
+      push(0, 'LWPOLYLINE');
+      push(8, 'A-AREA-POLY');
+      push(90, poly.pts.length);
+      push(70, poly.closed ? 1 : 0);
+      for (const p of poly.pts) {
+        push(10, (p.x * unitFactor).toFixed(4));
+        push(20, (p.y * unitFactor).toFixed(4));
+      }
+    }
+  }
+
+  // 4h. Topographic Elevation Contours (C-TOPO-MAJR, C-TOPO-MINR) and Altitude Labels (C-TOPO-TEXT)
+  if (hasElevation && contours.length > 0) {
+    const contourInterval = elevationGrid.contourInterval || 1.0;
+    const majorInterval = contourInterval * 5;
+
+    for (const contour of contours) {
+      const elev = contour.elevation;
+      const rem = Math.abs(elev % majorInterval);
+      const isMajor = rem < 1e-3 || Math.abs(rem - majorInterval) < 1e-3;
+      const layerName = isMajor ? 'C-TOPO-MAJR' : 'C-TOPO-MINR';
+      const elevStr = typeof elev === 'number' ? elev.toFixed(4) : String(elev);
+
+      const polylines = stitchSegmentsToPolylines(contour.lines);
+      for (const poly of polylines) {
+        if (!poly.pts || poly.pts.length < 2) continue;
+
         push(0, 'LWPOLYLINE');
-        push(8, 'A-AREA-POLY');
-        push(90, seg.pts.length);
-        push(70, 0); // Open polyline for site segment
-        for (const p of seg.pts) {
+        push(8, layerName);
+        push(38, elevStr);
+        push(90, poly.pts.length);
+        push(70, poly.isClosed ? 1 : 0);
+        for (const p of poly.pts) {
           push(10, (p.x * unitFactor).toFixed(4));
           push(20, (p.y * unitFactor).toFixed(4));
+        }
+
+        // Midpoint elevation tag on C-TOPO-TEXT for major contours
+        if (isMajor && poly.pts.length >= 2) {
+          const midIdx = Math.floor(poly.pts.length / 2);
+          const pPrev = poly.pts[midIdx - 1];
+          const pCurr = poly.pts[midIdx];
+          const mx = (pPrev.x + pCurr.x) / 2;
+          const my = (pPrev.y + pCurr.y) / 2;
+
+          const unitSuffix = units === 'meters' ? 'm' : 'ft';
+          const tagText = escapeDXFText(`${elev.toFixed(1)}${unitSuffix}`);
+          const labelHeight = 8 * unitFactor;
+
+          push(0, 'TEXT');
+          push(8, 'C-TOPO-TEXT');
+          push(10, (mx * unitFactor).toFixed(4));
+          push(20, (my * unitFactor).toFixed(4));
+          push(30, '0.0');
+          push(40, labelHeight.toFixed(4));
+          push(1, tagText);
+          push(72, 1); // Center horizontal
+          push(73, 2); // Middle vertical
+          push(11, (mx * unitFactor).toFixed(4));
+          push(21, (my * unitFactor).toFixed(4));
+          push(31, '0.0');
         }
       }
     }

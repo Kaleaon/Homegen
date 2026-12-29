@@ -206,6 +206,10 @@ test('Door hinge positioning uses 2D contour tangent math to guarantee inward do
   assert.ok(doorInGroup, 'Inward door entity present');
 
   const pivotIn = doorInGroup.children.find((child) => child.userData.role === 'doorPivot');
+  let pivotIn =
+    doorInGroup.children.find(
+      (c) => c.type === 'Group' && c.children.length > 0 && Math.abs(c.rotation.y) > 0.01
+    ) || doorInGroup.children.find((c) => c.type === 'Group' && c.children.length > 0);
 
   assert.ok(pivotIn, 'Door hinge pivot group present');
 

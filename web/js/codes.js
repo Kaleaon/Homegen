@@ -8,9 +8,12 @@ import {
   WALLS,
   resolveWallIndex,
   getRoomWallKeys,
+  getRoomPoints,
   getRoomClearSpan,
+  polygonCentroid,
   polygonsOverlap,
   wallLength,
+  wallArcLength,
   interior,
   interiorPolygonData,
   polygonContainsRect,
@@ -31,7 +34,7 @@ import {
   itemToPolygon,
 } from './geometry.js';
 import { ITEM_BY_ID, OPENING_BY_ID, ROOM_TYPES, openingMetrics } from './catalog.js';
-import { addItem, addOpening, createRoom } from './model.js';
+import { addItem, addOpening, createRoom, getWallFinish, setWallFinish } from './model.js';
 import { ensureSpatialIndex } from './gisBridge.js';
 
 const MOISTURE_ROOMS = new Set(['bathroom', 'laundry']);
@@ -162,33 +165,57 @@ export function daylight(state, room) {
       m.clearH >= EGRESS.minH &&
       m.clearW * m.clearH >= EGRESS.minArea &&
       def.sill <= EGRESS.maxSill
-    )
+    ) {
       egress = true;
+      maxSillOk = true;
+    }
   }
   const area = floorAreaSqFt(room) * 144;
   return { glaze, operable, egress, needGlaze: area * 0.08, needVent: area * 0.04, maxSillOk };
 }
 
-/** NEC 210.52(A)-style wall coverage: every wall space >= 24" needs an outlet within 72" of every point. */
-export function outletSegments(state, room) {
-  const segs = [];
+/** Precompute unbroken wall intervals (excluding doors) per wall of `room`. */
+export function computeWallIntervals(state, room) {
   const walls = getRoomWallKeys(room);
+  const wallIntervals = [];
   for (const wall of walls) {
-    const len = wallLength(room, wall);
-    let iv = [[WT / 2, len - WT / 2]];
+    const chordLen = wallLength(room, wall);
+    const arcLen = wallArcLength(room, wall);
+    const scale = chordLen > 0 ? arcLen / chordLen : 1;
+    let iv = [[WT / 2, arcLen - WT / 2]];
     for (const { o, from, to } of wallOpenings(state, room, wall))
-      if (o.kind === 'door') iv = subtractInterval(iv, [from, to]);
+      if (o.kind === 'door') iv = subtractInterval(iv, [from * scale, to * scale]);
+    wallIntervals.push({ wall, intervals: iv, scale });
+  }
+  return wallIntervals;
+}
+
+/** NEC 210.52(A)-style wall coverage: every wall space >= 24" needs an outlet within 72" of every point. */
+export function outletSegments(state, room, wallIntervals = null) {
+  const segs = [];
+  const resolvedIntervals = wallIntervals ?? computeWallIntervals(state, room);
+  for (const entry of resolvedIntervals) {
+    const { wall, intervals } = entry;
+    if (!intervals.some(([a, b]) => b - a >= 24)) continue;
+    const scale =
+      entry.scale ??
+      (() => {
+        const chordLen = wallLength(room, wall);
+        const arcLen = wallArcLength(room, wall);
+        return chordLen > 0 ? arcLen / chordLen : 1;
+      })();
+    const wallIdx = resolveWallIndex(wall);
     const outs = room.items.filter(
       (i) =>
-        resolveWallIndex(i.wall) === resolveWallIndex(wall) &&
+        resolveWallIndex(i.wall) === wallIdx &&
         ITEM_BY_ID[i.type]?.cat === 'electrical' &&
         ITEM_BY_ID[i.type]?.shape === 'outlet'
     );
-    for (const [a, b] of iv) {
+    for (const [a, b] of intervals) {
       if (b - a < 24) continue;
       const mine = outs
-        .filter((i) => i.offset >= a - EPS && i.offset <= b + EPS)
-        .map((i) => i.offset)
+        .map((i) => i.offset * scale)
+        .filter((off) => off >= a - EPS && off <= b + EPS)
         .sort((x, y) => x - y);
       let covered = mine.length > 0;
       if (covered) {
@@ -203,7 +230,7 @@ export function outletSegments(state, room) {
 }
 
 /** Stairs rooms on the adjacent levels whose footprint overlaps this one by >= 60%. */
-export function stairPartners(state, room) {
+function stairPartners(state, room) {
   if (room.type !== 'stairs') return [];
   return state.rooms.filter(
     (o) =>
@@ -405,13 +432,17 @@ export function cloneStateForTrial(state) {
     res.rooms = state.rooms.map((room) => {
       const r = cleanCloneObject(room);
       if (room.walls) r.walls = cleanCloneObject(room.walls);
-      if (room.wallUV) {
-        r.wallUV = {
-          N: cleanCloneObject(room.wallUV.N),
-          E: cleanCloneObject(room.wallUV.E),
-          S: cleanCloneObject(room.wallUV.S),
-          W: cleanCloneObject(room.wallUV.W),
-        };
+      if (room.wallUV && typeof room.wallUV === 'object') {
+        r.wallUV = {};
+        for (const [k, v] of Object.entries(room.wallUV)) {
+          if (v !== undefined) r.wallUV[k] = cleanCloneObject(v);
+        }
+      }
+      if (room.wallAssemblyOverrides && typeof room.wallAssemblyOverrides === 'object') {
+        r.wallAssemblyOverrides = {};
+        for (const [k, v] of Object.entries(room.wallAssemblyOverrides)) {
+          if (v !== undefined) r.wallAssemblyOverrides[k] = cleanCloneObject(v);
+        }
       }
       if (room.openings) {
         r.openings = room.openings.map((o) => {
@@ -905,7 +936,7 @@ export function evaluate(state, options = {}) {
         for (const other of room.items)
           if (
             other.id > it.id &&
-            other.wall === it.wall &&
+            resolveWallIndex(other.wall) === resolveWallIndex(it.wall) &&
             ITEM_BY_ID[other.type].mount === 'wall' &&
             Math.abs(other.offset - it.offset) < 6
           )
@@ -974,8 +1005,8 @@ export function evaluate(state, options = {}) {
           'floor finish must be moisture-resistant.',
           { fixable: true }
         );
-      for (const w of WALLS)
-        if (!WALL_WET(room.walls[w]))
+      for (const w of getRoomWallKeys(room))
+        if (!WALL_WET(getWallFinish(room, w, null)))
           R(
             'wet-wall',
             'IRC R702.4 / practice',
@@ -1295,7 +1326,10 @@ function doorPreference(room, other) {
 
 function addExteriorWindow(state, roomId, types, baseReport = null) {
   const room = state.rooms.find((r) => r.id === roomId);
-  const walls = [...WALLS].sort((a, b) => wallLength(room, b) - wallLength(room, a));
+  if (!room) return null;
+  const walls = [...getRoomWallKeys(room)].sort(
+    (a, b) => wallLength(room, b) - wallLength(room, a)
+  );
   for (const type of types) {
     const def = OPENING_BY_ID[type];
     for (const wall of walls) {
@@ -1311,7 +1345,12 @@ function addExteriorWindow(state, roomId, types, baseReport = null) {
 
 const center = (room) => {
   const ir = interior(room);
-  return { x: ir.x + ir.w / 2, y: ir.y + ir.h / 2 };
+  const bboxMid = { x: ir.x + ir.w / 2, y: ir.y + ir.h / 2 };
+  const innerPoly = interiorPolygonData(room);
+  if (polygonContainsRect(innerPoly, { x: bboxMid.x - 4, y: bboxMid.y - 4, w: 8, h: 8 })) {
+    return bboxMid;
+  }
+  return polygonCentroid(innerPoly.points);
 };
 
 function addCeiling(state, roomId, type, dx = 0, dy = 0, baseReport = null) {
@@ -1363,10 +1402,10 @@ export function autoComply(state, options = {}) {
     if (!checkTarget) return false;
     const t = String(targetId).toLowerCase();
     const c = String(checkTarget).toLowerCase();
-    if (t === 'home' || c === 'home') return true;
-    return (
-      c === t || t.includes(c) || c.includes(t) || t.startsWith(c + ':') || c.startsWith(t + ':')
-    );
+    if (t === 'home' || t.endsWith(':home') || c === 'home') return true;
+    if (c === t || t.endsWith(':' + c) || c.startsWith(t + ':')) return true;
+    if ((':' + t).includes(':outlets:' + c + ':')) return true;
+    return false;
   };
 
   const log = [];
@@ -1409,9 +1448,9 @@ export function autoComply(state, options = {}) {
           r.floor = 'floor_tile_gray';
           addDiff(r.id, 'modify', 'floor', `${r.name}: moisture-resistant floor`);
         }
-        for (const w of WALLS)
-          if (!WALL_WET(r.walls[w]) && shouldFix(`${r.id}:${w}`)) {
-            r.walls[w] = r.type === 'bathroom' ? 'wall_tile_white' : 'paint_white';
+        for (const w of getRoomWallKeys(r))
+          if (!WALL_WET(getWallFinish(r, w, null)) && shouldFix(`${r.id}:${w}`)) {
+            setWallFinish(r, w, r.type === 'bathroom' ? 'wall_tile_white' : 'paint_white');
             addDiff(
               `${r.id}:${w}`,
               'modify',
@@ -1520,7 +1559,7 @@ export function autoComply(state, options = {}) {
           .filter((r) => order.includes(r.type) || true);
         outer: for (const r of cands) {
           if (!shouldFix(r.id)) continue;
-          for (const wall of WALLS) {
+          for (const wall of getRoomWallKeys(r)) {
             const spans = freeSpans(state, r, wall, { exterior: true, minLen: 36 });
             if (spans.length) {
               const openId = tryOpening(state, r.id, 'door_entry_36', wall, spans, 36, {}, rep());
@@ -1550,9 +1589,10 @@ export function autoComply(state, options = {}) {
               ? 'door_interior_30'
               : 'door_interior_32';
         const w = OPENING_BY_ID[type].w;
-        const nbrs = WALLS.flatMap((wall) =>
-          wallNeighbors(state.rooms, r, wall).map((n) => ({ wall, room: n.room }))
-        )
+        const nbrs = getRoomWallKeys(r)
+          .flatMap((wall) =>
+            wallNeighbors(state.rooms, r, wall).map((n) => ({ wall, room: n.room }))
+          )
           .filter((n) => cx.reachable.has(n.room.id))
           .sort((a, b) => doorPreference(r, b.room) - doorPreference(r, a.room));
         for (const n of nbrs) {
@@ -1631,15 +1671,24 @@ export function autoComply(state, options = {}) {
       }
       if (needsLight && !get().items.some((i) => i.type === 'switch')) {
         const cands = [];
-        for (const wall of WALLS)
+        const roomWalls = getRoomWallKeys(get());
+        for (const wall of roomWalls)
           for (const { o, from, to } of wallOpenings(state, get(), wall)) {
             if (o.kind !== 'door') continue;
             const dp = wallPoint(get(), wall, (from + to) / 2, 0);
-            for (const w2 of WALLS)
+            for (const w2 of roomWalls) {
+              const w2Openings = wallOpenings(state, get(), w2);
               for (let t2 = 8; t2 <= wallLength(get(), w2) - 8; t2 += 4) {
+                if (
+                  w2Openings.some(
+                    (op) => op.o.kind === 'door' && t2 > op.from - 2 && t2 < op.to + 2
+                  )
+                )
+                  continue;
                 const p = wallPoint(get(), w2, t2, 0);
                 cands.push({ w2, t2, d: Math.hypot(p.x - dp.x, p.y - dp.y) });
               }
+            }
           }
         cands.sort((a, b) => a.d - b.d);
         for (const cd of cands.slice(0, 40)) {
@@ -1663,25 +1712,30 @@ export function autoComply(state, options = {}) {
           }
       const outType = t.wet ? 'outlet_gfci' : 'outlet';
       if (t.habitable || r.type === 'laundry') {
+        const wallIntervals = computeWallIntervals(state, get());
+        const scaleByWall = new Map(wallIntervals.map((entry) => [entry.wall, entry.scale]));
         for (let k = 0; k < 20; k++) {
-          const seg = outletSegments(state, get()).find((s) => !s.covered);
+          const curRoom = get();
+          const seg = outletSegments(state, curRoom, wallIntervals).find((s) => !s.covered);
           if (!seg) break;
+          const scale = scaleByWall.get(seg.wall) ?? 1;
           const parts = seg.need;
           let placed = false;
           for (let p = 0; p < parts && !placed; p++) {
             const c = seg.from + ((p + 0.5) * (seg.to - seg.from)) / parts;
+            const cWall = c / scale;
             if (
-              get().items.some(
+              curRoom.items.some(
                 (i) =>
-                  i.wall === seg.wall &&
-                  Math.abs(i.offset - c) < 6 &&
+                  resolveWallIndex(i.wall) === resolveWallIndex(seg.wall) &&
+                  Math.abs(i.offset - cWall) < 6 &&
                   ITEM_BY_ID[i.type].shape === 'outlet'
               )
             )
               continue;
             for (const off of [c, c - 12, c + 12, c - 24, c + 24])
               if (off >= seg.from && off <= seg.to) {
-                const itemId = addWallItem(state, id, outType, seg.wall, off, rep());
+                const itemId = addWallItem(state, id, outType, seg.wall, off / scale, rep());
                 if (itemId) {
                   placed = true;
                   addDiff(itemId, 'add', 'item', `${r.name}: added outlet on ${seg.wall} wall`);
@@ -1697,8 +1751,16 @@ export function autoComply(state, options = {}) {
         Math.max(ir.w, ir.h) >= 120 &&
         !get().items.some((i) => ITEM_BY_ID[i.type].shape === 'outlet')
       ) {
-        const wall = ir.w >= ir.h ? 'N' : 'W';
-        const itemId = addWallItem(state, id, 'outlet', wall, wallLength(get(), wall) / 2, rep());
+        const curRoom = get();
+        const wall =
+          getRoomPoints(curRoom).length === 4
+            ? ir.w >= ir.h
+              ? 'N'
+              : 'W'
+            : [...getRoomWallKeys(curRoom)].sort(
+                (a, b) => wallLength(curRoom, b) - wallLength(curRoom, a)
+              )[0];
+        const itemId = addWallItem(state, id, 'outlet', wall, wallLength(curRoom, wall) / 2, rep());
         if (itemId) addDiff(itemId, 'add', 'item', `${r.name}: added hallway outlet`);
       }
       if (r.type === 'bathroom') {
@@ -1717,7 +1779,7 @@ export function autoComply(state, options = {}) {
         };
         if (!near() || !hasG) {
           if (lav) {
-            outer3: for (const wall of WALLS) {
+            outer3: for (const wall of getRoomWallKeys(get())) {
               const len = wallLength(get(), wall);
               for (let t2 = 8; t2 <= len - 8; t2 += 4) {
                 const p = wallPoint(get(), wall, t2, 0);
@@ -1732,12 +1794,13 @@ export function autoComply(state, options = {}) {
               }
             }
           } else {
+            const firstWall = getRoomWallKeys(get())[0];
             const itemId = addWallItem(
               state,
               id,
               'outlet_gfci',
-              'N',
-              wallLength(get(), 'N') / 2,
+              firstWall,
+              wallLength(get(), firstWall) / 2,
               rep()
             );
             if (itemId) addDiff(itemId, 'add', 'item', `${r.name}: added GFCI outlet`);

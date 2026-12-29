@@ -1,14 +1,22 @@
 import { createGridSettings } from './gridSettings.mjs';
 import { SnapModeState } from './snapModes.mjs';
-import { TransformGizmo } from './transformGizmos.mjs';
+import { TransformGizmo, clampPositionToBounds } from './transformGizmos.mjs';
 import { RoomDrawingTool } from './roomDrawingTool.mjs';
-import { validatePlacement, createPlacementFeedback } from './collision.mjs';
+import { validatePlacement, createPlacementFeedback, invalidateBoundingBox } from './collision.mjs';
+import {
+  parseExplicitLengthInches,
+  computeVectorAngle,
+  computeVertexFromAngle,
+} from './math2d.mjs';
 import {
   getConstraintHandles,
   resizeRoomWithConstraints,
   validateRoomDimensions,
   fmtDimensionText,
+  fmtAngleDegrees,
 } from './constraintHandles.mjs';
+
+export { parseExplicitLengthInches, computeVectorAngle, computeVertexFromAngle };
 
 export class InteractionLayer {
   constructor(options = {}) {
@@ -16,6 +24,15 @@ export class InteractionLayer {
     this.snapModes = new SnapModeState(options.snapModes);
     this.transformGizmo = new TransformGizmo(this.gridSettings, this.snapModes);
     this.roomTool = new RoomDrawingTool(this.gridSettings, this.snapModes);
+    this._boundingBoxCache = new WeakMap();
+  }
+
+  invalidatePolygonCache(polygon) {
+    if (polygon === undefined) {
+      this._boundingBoxCache = new WeakMap();
+      return;
+    }
+    invalidateBoundingBox(polygon, this._boundingBoxCache);
   }
 
   getConstraintHandles(room, options = {}) {
@@ -28,7 +45,11 @@ export class InteractionLayer {
     if (handleIndexOrId === undefined || handleIndexOrId === null)
       throw new Error('resizeRoomWithConstraints: handleIndexOrId is required');
     if (!pointerPoint) throw new Error('resizeRoomWithConstraints: pointerPoint is required');
-    return resizeRoomWithConstraints(room, handleIndexOrId, pointerPoint, options);
+    const mergedOptions =
+      options.explicitAngleDegrees !== undefined
+        ? options
+        : { ...options, explicitAngleDegrees: this.gridSettings?.explicitAngleDegrees };
+    return resizeRoomWithConstraints(room, handleIndexOrId, pointerPoint, mergedOptions);
   }
 
   validateRoomDimensions(roomType, w, h) {
@@ -37,6 +58,10 @@ export class InteractionLayer {
 
   fmtDimensionText(w, h) {
     return fmtDimensionText(w, h);
+  }
+
+  fmtAngleDegrees(degrees) {
+    return fmtAngleDegrees(degrees);
   }
 
   setGridSettings(partialSettings) {
@@ -70,8 +95,13 @@ export class InteractionLayer {
         x: p.x + offset.x,
         y: p.y + offset.y,
       }));
-      const validation = validatePlacement(movedPolygon, context.existingPolygons);
-      result.placementFeedback = createPlacementFeedback(movedPolygon, validation);
+      const validation = validatePlacement(movedPolygon, context.existingPolygons, {
+        boundingBoxCache: this._boundingBoxCache,
+        existingBoundingBoxes: context.existingBoundingBoxes,
+        dynamicPolygons: context.dynamicPolygons,
+        tolerance: context.tolerance,
+      });
+      result.placementFeedback = createPlacementFeedback(movedPolygon, validation, context);
     }
 
     return result;
@@ -106,8 +136,13 @@ export class InteractionLayer {
         x: entity.position.x + (p.x - entity.position.x) * scaleFactor,
         y: entity.position.y + (p.y - entity.position.y) * scaleFactor,
       }));
-      const validation = validatePlacement(scaledPolygon, context.existingPolygons);
-      result.placementFeedback = createPlacementFeedback(scaledPolygon, validation);
+      const validation = validatePlacement(scaledPolygon, context.existingPolygons, {
+        boundingBoxCache: this._boundingBoxCache,
+        existingBoundingBoxes: context.existingBoundingBoxes,
+        dynamicPolygons: context.dynamicPolygons,
+        tolerance: context.tolerance,
+      });
+      result.placementFeedback = createPlacementFeedback(scaledPolygon, validation, context);
     }
 
     return result;
@@ -119,16 +154,176 @@ export class InteractionLayer {
     return this.transformGizmo.scale3D(entity, pointerPoint3D, context);
   }
 
+  parseExplicitLengthInches(input) {
+    return parseExplicitLengthInches(input);
+  }
+
+  computeVectorAngle(anchor, targetPoint) {
+    if (!anchor) throw new Error('computeVectorAngle: anchor is required');
+    if (!targetPoint) throw new Error('computeVectorAngle: targetPoint is required');
+    return computeVectorAngle(anchor, targetPoint);
+  }
+
+  computeVertexFromAngle(anchor, angleRadians, lengthInches) {
+    return computeVertexFromAngle(anchor, angleRadians, lengthInches);
+  }
+
+  setEntityPosition(entity, positionOrX, yOrContext = {}, maybeContext = {}) {
+    if (!entity) throw new Error('setEntityPosition: entity is required');
+    if (arguments.length < 2 || (positionOrX === null && arguments.length < 3)) {
+      throw new Error('setEntityPosition: position is required');
+    }
+
+    let result;
+    let context;
+    if (positionOrX !== null && typeof positionOrX === 'object') {
+      context = yOrContext || {};
+      result = this.transformGizmo.setExactPosition(entity, positionOrX);
+    } else {
+      context = maybeContext || {};
+      result = this.transformGizmo.setExactPosition(entity, positionOrX, yOrContext);
+    }
+
+    if (context.bounds) {
+      const clamped = clampPositionToBounds(result.position, context.bounds);
+      result.position = result.position.z !== undefined ? clamped : { x: clamped.x, y: clamped.y };
+    }
+
+    const basePos =
+      entity.position ||
+      (typeof entity.x === 'number' && Number.isFinite(entity.x)
+        ? { x: entity.x, y: Number.isFinite(entity.y) ? entity.y : 0 }
+        : { x: 0, y: 0 });
+
+    if (context.existingPolygons && entity.polygon) {
+      const offset = {
+        x: result.position.x - (Number.isFinite(basePos.x) ? basePos.x : 0),
+        y: result.position.y - (Number.isFinite(basePos.y) ? basePos.y : 0),
+      };
+      const movedPolygon = entity.polygon.map((p) => ({
+        x: p.x + offset.x,
+        y: p.y + offset.y,
+      }));
+      const validation = validatePlacement(movedPolygon, context.existingPolygons, {
+        boundingBoxCache: this._boundingBoxCache,
+        existingBoundingBoxes: context.existingBoundingBoxes,
+        dynamicPolygons: context.dynamicPolygons,
+        tolerance: context.tolerance,
+      });
+      result.placementFeedback = createPlacementFeedback(movedPolygon, validation, context);
+    }
+
+    return result;
+  }
+
+  setEntityRotation(entity, angleDegrees, context = {}) {
+    if (!entity) throw new Error('setEntityRotation: entity is required');
+    const safeContext = context || {};
+    const result = this.transformGizmo.setExactRotation(entity, angleDegrees, safeContext);
+
+    if (safeContext.existingPolygons && entity.polygon) {
+      const basePos =
+        entity.position ||
+        (typeof entity.x === 'number' && Number.isFinite(entity.x)
+          ? { x: entity.x, y: Number.isFinite(entity.y) ? entity.y : 0 }
+          : { x: 0, y: 0 });
+      const prevRad = Number.isFinite(entity.rotation)
+        ? entity.rotation
+        : Number.isFinite(entity.rot)
+          ? (entity.rot * Math.PI) / 180
+          : 0;
+      const deltaRad = result.rotation - prevRad;
+      const cos = Math.cos(deltaRad);
+      const sin = Math.sin(deltaRad);
+      const cx = Number.isFinite(basePos.x) ? basePos.x : 0;
+      const cy = Number.isFinite(basePos.y) ? basePos.y : 0;
+      const rotatedPolygon = entity.polygon.map((p) => {
+        const dx = p.x - cx;
+        const dy = p.y - cy;
+        return {
+          x: cx + dx * cos - dy * sin,
+          y: cy + dx * sin + dy * cos,
+        };
+      });
+      const validation = validatePlacement(rotatedPolygon, safeContext.existingPolygons, {
+        boundingBoxCache: this._boundingBoxCache,
+        existingBoundingBoxes: safeContext.existingBoundingBoxes,
+        dynamicPolygons: safeContext.dynamicPolygons,
+        tolerance: safeContext.tolerance,
+      });
+      result.placementFeedback = createPlacementFeedback(rotatedPolygon, validation, safeContext);
+    }
+
+    return result;
+  }
+
+  setEntityScale(entity, scaleInput, context = {}) {
+    if (!entity) throw new Error('setEntityScale: entity is required');
+    const safeContext = context || {};
+    const result = this.transformGizmo.setExactScale(entity, scaleInput);
+
+    if (safeContext.existingPolygons && entity.polygon) {
+      const basePos =
+        entity.position ||
+        (typeof entity.x === 'number' && Number.isFinite(entity.x)
+          ? { x: entity.x, y: Number.isFinite(entity.y) ? entity.y : 0 }
+          : { x: 0, y: 0 });
+      const prevScaleX =
+        typeof entity.scale === 'number' && Number.isFinite(entity.scale)
+          ? entity.scale
+          : Number.isFinite(entity.scale?.x)
+            ? entity.scale.x
+            : 1;
+      const prevScaleY =
+        typeof entity.scale === 'number' && Number.isFinite(entity.scale)
+          ? entity.scale
+          : Number.isFinite(entity.scale?.y)
+            ? entity.scale.y
+            : prevScaleX;
+      const factorX = result.scale.x / (prevScaleX || 1);
+      const factorY = result.scale.y / (prevScaleY || 1);
+      const cx = Number.isFinite(basePos.x) ? basePos.x : 0;
+      const cy = Number.isFinite(basePos.y) ? basePos.y : 0;
+      const scaledPolygon = entity.polygon.map((p) => ({
+        x: cx + (p.x - cx) * factorX,
+        y: cy + (p.y - cy) * factorY,
+      }));
+      const validation = validatePlacement(scaledPolygon, safeContext.existingPolygons, {
+        boundingBoxCache: this._boundingBoxCache,
+        existingBoundingBoxes: safeContext.existingBoundingBoxes,
+        dynamicPolygons: safeContext.dynamicPolygons,
+        tolerance: safeContext.tolerance,
+      });
+      result.placementFeedback = createPlacementFeedback(scaledPolygon, validation, safeContext);
+    }
+
+    return result;
+  }
+
   addRoomCorner(rawPoint, context = {}) {
     if (!rawPoint) throw new Error('addRoomCorner: rawPoint is required');
     if (!context) throw new Error('addRoomCorner: context is required');
     return this.roomTool.addCorner(rawPoint, context);
   }
 
-  previewRoom(rawPoint, context = {}) {
+  addRoomCornerWithLength(rawPoint, explicitLength, context = {}) {
+    if (!rawPoint) throw new Error('addRoomCornerWithLength: rawPoint is required');
+    if (!context) throw new Error('addRoomCornerWithLength: context is required');
+    return this.roomTool.addCornerWithLength(rawPoint, explicitLength, context);
+  }
+
+  previewRoom(rawPoint, lengthOrContext = {}, maybeContext = {}) {
     if (!rawPoint) throw new Error('previewRoom: rawPoint is required');
-    if (!context) throw new Error('previewRoom: context is required');
-    return this.roomTool.preview(rawPoint, context);
+    if (
+      typeof lengthOrContext === 'number' ||
+      typeof lengthOrContext === 'string' ||
+      lengthOrContext === null
+    ) {
+      if (!maybeContext) throw new Error('previewRoom: context is required');
+      return this.roomTool.preview(rawPoint, lengthOrContext, maybeContext);
+    }
+    if (!lengthOrContext) throw new Error('previewRoom: context is required');
+    return this.roomTool.preview(rawPoint, lengthOrContext);
   }
 
   closeRoom(context = {}) {
@@ -142,6 +337,23 @@ export class InteractionLayer {
 
   getRoomPoints() {
     return this.roomTool.getPoints();
+  }
+
+  getRoomBulges() {
+    return this.roomTool.getBulges();
+  }
+
+  setEdgeBulge(index, bulge) {
+    this.roomTool.setEdgeBulge(index, bulge);
+    return this.roomTool.getEdgeBulge(index);
+  }
+
+  getEdgeBulge(index) {
+    return this.roomTool.getEdgeBulge(index);
+  }
+
+  adjustBulge(index, delta) {
+    return this.roomTool.adjustBulge(index, delta);
   }
 
   canCloseRoom() {

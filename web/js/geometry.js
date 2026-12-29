@@ -5,106 +5,307 @@ import {
   getArcParameters,
   pointOnArc,
   tessellateArc,
+  sagittaFromBulge,
+  bulgeFromSagitta,
+  radiusFromBulge,
+  bulgeFromRadius,
+  parseCurveHudInput,
 } from '../../designer3d/tools/math2d.mjs';
+import {
+  polygonsOverlapOpenInterior,
+  tessellateRoomPolygon,
+} from '../../designer3d/tools/collision.mjs';
 import proj4 from '#proj4';
-import { registerAllEPSG, isRegisteredEPSG } from './epsgRegistry.js';
+import { registerAllEPSG, isRegisteredEPSG, normalizeCode } from './epsgRegistry.js';
 
-export { closestPointOnArc, arcPolygonEdges, getArcParameters, pointOnArc, tessellateArc };
+export {
+  closestPointOnArc,
+  arcPolygonEdges,
+  getArcParameters,
+  pointOnArc,
+  tessellateArc,
+  sagittaFromBulge,
+  bulgeFromSagitta,
+  radiusFromBulge,
+  bulgeFromRadius,
+  parseCurveHudInput,
+};
 
 // Register pre-compiled EPSG projection definitions
 if (proj4 && proj4.defs) {
   registerAllEPSG(proj4);
 }
 
-function safeProj4(sDef, tDef, pt) {
+const proj4ConverterCache = new Map();
+
+function tryProj4(sDef, tDef, pt) {
   try {
     if (sDef.startsWith('EPSG:') && !isRegisteredEPSG(sDef)) {
       console.warn(`[Geometry] Unsupported EPSG projection code "${sDef}". Falling back safely.`);
-      return [pt[0], pt[1]];
+      return null;
     }
     if (tDef.startsWith('EPSG:') && !isRegisteredEPSG(tDef)) {
       console.warn(`[Geometry] Unsupported EPSG projection code "${tDef}". Falling back safely.`);
-      return [pt[0], pt[1]];
+      return null;
     }
-    const res = proj4(sDef, tDef, pt);
+    const pairKey = `${sDef}->${tDef}`;
+    let converter = proj4ConverterCache.get(pairKey);
+    if (!converter) {
+      converter = proj4(sDef, tDef);
+      if (proj4ConverterCache.size < 128) {
+        proj4ConverterCache.set(pairKey, converter);
+      }
+    }
+    const res = converter.forward([pt[0], pt[1]]);
     if (!res || isNaN(res[0]) || isNaN(res[1])) {
       console.warn(`[Geometry] Reprojection returned invalid coordinates for ${sDef} -> ${tDef}`);
-      return [pt[0], pt[1]];
+      return null;
     }
     return res;
   } catch (err) {
     console.warn(`[Geometry] Safe reprojection caught error (${sDef} -> ${tDef}): ${err.message}`);
-    return [pt[0], pt[1]];
+    return null;
   }
 }
 
-class SpatialCache {
+function safeProj4(sDef, tDef, pt) {
+  return tryProj4(sDef, tDef, pt) || [pt[0], pt[1]];
+}
+
+export class SpatialCache {
   constructor(maxSize = 2000) {
     this.maxSize = maxSize;
     this.cache = new Map();
+    this._hotX = NaN;
+    this._hotY = NaN;
+    this._hotS = null;
+    this._hotT = null;
+    this._hotVal = undefined;
   }
 
   getKey(coords, sourceCRS, targetCRS) {
-    const sStr =
-      typeof sourceCRS === 'string' ? sourceCRS : sourceCRS?.epsg || JSON.stringify(sourceCRS);
-    const tStr =
-      typeof targetCRS === 'string' ? targetCRS : targetCRS?.epsg || JSON.stringify(targetCRS);
+    const sDef = resolveCRSDef(sourceCRS);
+    const tDef = resolveCRSDef(targetCRS);
+    const explicitOrigin = extractExplicitOrigin(sourceCRS) || extractExplicitOrigin(targetCRS);
+    const originSuffix =
+      sDef === 'PLAN' || tDef === 'PLAN' || explicitOrigin
+        ? (() => {
+            const orig = explicitOrigin || DEFAULT_PLAN_ORIGIN;
+            return `@${Math.round(orig[0] * 1e7)},${Math.round(orig[1] * 1e7)}`;
+          })()
+        : '';
+    const sStr = `${sDef}${sDef === 'PLAN' ? originSuffix : ''}`;
+    const tStr = `${tDef}${tDef === 'PLAN' || (sDef !== 'PLAN' && originSuffix) ? originSuffix : ''}`;
     if (typeof coords === 'number') return `${coords}:${sStr}:${tStr}`;
     if (Array.isArray(coords) && coords.length >= 2 && typeof coords[0] === 'number') {
-      return `${coords[0].toFixed(6)},${coords[1].toFixed(6)}:${sStr}:${tStr}`;
+      if (!Number.isFinite(coords[0]) || !Number.isFinite(coords[1])) return null;
+      const base = `${Math.round(coords[0] * 1e6)},${Math.round(coords[1] * 1e6)}:${sStr}:${tStr}`;
+      return coords.length === 2 ? base : `${base}:${coords.slice(2).join(',')}`;
     }
     return null;
   }
 
   get(coords, sourceCRS, targetCRS) {
+    if (
+      typeof sourceCRS === 'string' &&
+      typeof targetCRS === 'string' &&
+      sourceCRS === this._hotS &&
+      targetCRS === this._hotT &&
+      Array.isArray(coords) &&
+      coords.length === 2 &&
+      coords[0] === this._hotX &&
+      coords[1] === this._hotY
+    ) {
+      return this._hotVal;
+    }
     const key = this.getKey(coords, sourceCRS, targetCRS);
     if (!key) return null;
-    return this.cache.get(key);
+    const hit = this.cache.get(key);
+    if (
+      hit !== undefined &&
+      typeof sourceCRS === 'string' &&
+      typeof targetCRS === 'string' &&
+      Array.isArray(coords) &&
+      coords.length === 2 &&
+      typeof coords[0] === 'number'
+    ) {
+      this._hotX = coords[0];
+      this._hotY = coords[1];
+      this._hotS = sourceCRS;
+      this._hotT = targetCRS;
+      this._hotVal = hit;
+    }
+    return hit;
   }
 
   set(coords, sourceCRS, targetCRS, result) {
     const key = this.getKey(coords, sourceCRS, targetCRS);
     if (!key) return;
-    if (this.cache.size >= this.maxSize) {
+    if (this.cache.size >= this.maxSize && !this.cache.has(key)) {
       const firstKey = this.cache.keys().next().value;
       this.cache.delete(firstKey);
+      this._hotS = null;
     }
     this.cache.set(key, result);
+    if (
+      typeof sourceCRS === 'string' &&
+      typeof targetCRS === 'string' &&
+      Array.isArray(coords) &&
+      coords.length === 2 &&
+      typeof coords[0] === 'number'
+    ) {
+      this._hotX = coords[0];
+      this._hotY = coords[1];
+      this._hotS = sourceCRS;
+      this._hotT = targetCRS;
+      this._hotVal = result;
+    }
   }
 
   clear() {
     this.cache.clear();
+    this._hotX = NaN;
+    this._hotY = NaN;
+    this._hotS = null;
+    this._hotT = null;
+    this._hotVal = undefined;
   }
 }
 
 export const reprojectionCache = new SpatialCache();
 
+const crsDefCache = new Map();
+const DEFAULT_PLAN_ORIGIN = [-122.4194, 37.7749];
+const INCH_TO_METER = 0.0254;
+const CRS_UNIT_TO_METER = {
+  m: 1,
+  meter: 1,
+  meters: 1,
+  'us-ft': 1200 / 3937,
+  ft: 0.3048,
+  foot: 0.3048,
+  feet: 0.3048,
+};
+
 function resolveCRSDef(crs) {
   if (!crs) return 'EPSG:4326';
   if (typeof crs === 'string') {
-    const upper = crs.trim().toUpperCase();
-    if (upper === 'PLAN' || upper === 'LOCAL' || upper === 'INCHES') return 'PLAN';
-    if (/^\d+$/.test(upper)) return `EPSG:${upper}`;
-    return crs;
+    const hit = crsDefCache.get(crs);
+    if (hit !== undefined) return hit;
+    const trimmed = crs.trim();
+    const upper = trimmed.toUpperCase();
+    const resolved =
+      upper === 'PLAN' || upper === 'LOCAL' || upper === 'INCHES'
+        ? 'PLAN'
+        : trimmed.startsWith('+')
+          ? trimmed
+          : normalizeCode(crs) || 'EPSG:4326';
+    if (crsDefCache.size >= 256) {
+      crsDefCache.delete(crsDefCache.keys().next().value);
+    }
+    crsDefCache.set(crs, resolved);
+    return resolved;
+  }
+  if (typeof crs === 'number') {
+    return normalizeCode(crs) || 'EPSG:4326';
   }
   if (typeof crs === 'object') {
+    const rawCode = crs.epsg ?? crs.crs ?? crs.code;
+    if (rawCode !== undefined && rawCode !== null && rawCode !== '') {
+      const upper = String(rawCode).trim().toUpperCase();
+      if (upper === 'PLAN' || upper === 'LOCAL' || upper === 'INCHES') {
+        return 'PLAN';
+      }
+      const normalized = normalizeCode(rawCode);
+      if (normalized && isRegisteredEPSG(normalized)) {
+        return normalized;
+      }
+      if (crs.proj4) return crs.proj4;
+      return resolveCRSDef(String(rawCode));
+    }
     if (crs.proj4) return crs.proj4;
-    if (crs.epsg) return crs.epsg;
+    if (crs.origin) return 'PLAN';
   }
   return 'EPSG:4326';
 }
 
-function getPlanOrigin(crs) {
-  const defaultOrigin = [-122.4194, 37.7749];
-  if (!crs || typeof crs !== 'object') return defaultOrigin;
+function extractExplicitOrigin(crs) {
+  if (!crs || typeof crs !== 'object') return null;
   const o = crs.origin;
-  if (Array.isArray(o) && o.length >= 2) return [Number(o[0]), Number(o[1])];
-  if (o && typeof o === 'object') {
-    const lon = o.longitude ?? o.lon ?? o.x ?? -122.4194;
-    const lat = o.latitude ?? o.lat ?? o.y ?? 37.7749;
-    return [Number(lon), Number(lat)];
+  if (Array.isArray(o) && o.length >= 2) {
+    const lon = Number(o[0]);
+    const lat = Number(o[1]);
+    if (Number.isFinite(lon) && Number.isFinite(lat)) return [lon, lat];
   }
-  return defaultOrigin;
+  if (o && typeof o === 'object') {
+    const rawLon = o.longitude ?? o.lon ?? o.x;
+    const rawLat = o.latitude ?? o.lat ?? o.y;
+    if (rawLon !== undefined && rawLat !== undefined) {
+      const lon = Number(rawLon);
+      const lat = Number(rawLat);
+      if (Number.isFinite(lon) && Number.isFinite(lat)) return [lon, lat];
+    }
+  }
+  return null;
+}
+
+function resolvePlanOrigin(sourceCRS, targetCRS) {
+  return (
+    extractExplicitOrigin(sourceCRS) || extractExplicitOrigin(targetCRS) || DEFAULT_PLAN_ORIGIN
+  );
+}
+
+function getProj4StringForDef(def) {
+  if (!def || def === 'PLAN') return null;
+  if (typeof def === 'string' && def.startsWith('+')) return def;
+  if (proj4 && proj4.defs && proj4.defs[def]) {
+    const entry = proj4.defs[def];
+    if (typeof entry === 'string') return entry;
+  }
+  if (def === 'EPSG:4326') return '+proj=longlat +datum=WGS84 +no_defs +type=crs';
+  if (def === 'EPSG:3857') {
+    return '+proj=merc +a=6378137 +b=6378137 +lat_ts=0 +lon_0=0 +x_0=0 +y_0=0 +k=1 +units=m +nadgrids=@null +wktext +no_defs';
+  }
+  return null;
+}
+
+function getCRSProjectionModel(def) {
+  if (def === 'EPSG:4326') return { kind: 'longlat', unitToMeter: 1 };
+  if (def === 'EPSG:3857') return { kind: 'merc', unitToMeter: 1 };
+  if (proj4 && proj4.defs && proj4.defs[def] && typeof proj4.defs[def] === 'object') {
+    const entry = proj4.defs[def];
+    const projName = typeof entry.projName === 'string' ? entry.projName.toLowerCase() : '';
+    if (projName === 'longlat') return { kind: 'longlat', unitToMeter: 1 };
+    if (projName === 'merc') return { kind: 'merc', unitToMeter: 1 };
+    if (typeof entry.units === 'string') {
+      const unitKey = entry.units.toLowerCase();
+      if (CRS_UNIT_TO_METER[unitKey] !== undefined) {
+        return { kind: 'projected', unitToMeter: CRS_UNIT_TO_METER[unitKey] };
+      }
+    }
+    if (Number.isFinite(entry.to_meter) && entry.to_meter > 0) {
+      return { kind: 'projected', unitToMeter: entry.to_meter };
+    }
+    return { kind: 'projected', unitToMeter: 1 };
+  }
+  const projStr = getProj4StringForDef(def);
+  if (!projStr) return { kind: 'unknown', unitToMeter: 1 };
+  if (/\+proj=longlat\b/i.test(projStr)) return { kind: 'longlat', unitToMeter: 1 };
+  if (/\+proj=merc\b/i.test(projStr)) return { kind: 'merc', unitToMeter: 1 };
+
+  const toMeterMatch = projStr.match(/\+to_meter=([0-9.eE+-]+)/);
+  if (toMeterMatch) {
+    const parsed = parseFloat(toMeterMatch[1]);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return { kind: 'projected', unitToMeter: parsed };
+    }
+  }
+  const unitMatch = projStr.match(/\+units=([a-zA-Z0-9_-]+)/);
+  const unitKey = unitMatch ? unitMatch[1].toLowerCase() : 'm';
+  return {
+    kind: 'projected',
+    unitToMeter: CRS_UNIT_TO_METER[unitKey] ?? 1,
+  };
 }
 
 export function reproject(coords, sourceCRS = 'EPSG:4326', targetCRS = 'PLAN') {
@@ -169,45 +370,81 @@ export function reproject(coords, sourceCRS = 'EPSG:4326', targetCRS = 'PLAN') {
     const sDef = resolveCRSDef(sourceCRS);
     const tDef = resolveCRSDef(targetCRS);
 
-    if (sDef === tDef) {
+    if (sDef === tDef && sDef !== 'PLAN') {
       reprojectionCache.set(coords, sourceCRS, targetCRS, coords);
       return coords;
     }
 
-    const INCH_TO_METER = 0.0254;
     let resPt;
 
     if (sDef === 'PLAN' && tDef === 'PLAN') {
-      reprojectionCache.set(coords, sourceCRS, targetCRS, coords);
-      return coords;
-    }
+      const sOrig = extractExplicitOrigin(sourceCRS);
+      const tOrig = extractExplicitOrigin(targetCRS);
+      if (
+        !sOrig ||
+        !tOrig ||
+        (Math.abs(sOrig[0] - tOrig[0]) < 1e-12 && Math.abs(sOrig[1] - tOrig[1]) < 1e-12)
+      ) {
+        reprojectionCache.set(coords, sourceCRS, targetCRS, coords);
+        return coords;
+      }
+      const wgs = reproject([coords[0], coords[1]], sourceCRS, 'EPSG:4326');
+      resPt = reproject(wgs, 'EPSG:4326', targetCRS);
+    } else if (sDef === 'PLAN') {
+      const originLonLat = resolvePlanOrigin(sourceCRS, targetCRS);
+      const model = getCRSProjectionModel(tDef);
+      const groundEastMeters = coords[0] * INCH_TO_METER;
+      const groundNorthMeters = -coords[1] * INCH_TO_METER;
 
-    if (sDef === 'PLAN') {
-      // Plan inches to projected meters (EPSG:3857) relative to origin
-      const originLonLat = getPlanOrigin(sourceCRS);
-      const originMeters = safeProj4('EPSG:4326', 'EPSG:3857', originLonLat);
-      const xMeters = originMeters[0] + coords[0] * INCH_TO_METER;
-      const yMeters = originMeters[1] - coords[1] * INCH_TO_METER;
-
-      if (tDef === 'EPSG:3857') {
-        resPt = [xMeters, yMeters];
+      if (model.kind === 'longlat' || model.kind === 'merc') {
+        const cosLat = Math.max(1e-6, Math.cos((originLonLat[1] * Math.PI) / 180));
+        const originMerc = safeProj4('EPSG:4326', 'EPSG:3857', originLonLat);
+        const xMerc = originMerc[0] + groundEastMeters / cosLat;
+        const yMerc = originMerc[1] + groundNorthMeters / cosLat;
+        if (tDef === 'EPSG:3857') {
+          resPt = [xMerc, yMerc];
+        } else {
+          resPt = tryProj4('EPSG:3857', tDef, [xMerc, yMerc]) || [coords[0], coords[1]];
+        }
       } else {
-        resPt = safeProj4('EPSG:3857', tDef, [xMeters, yMeters]);
+        const originProj = tryProj4('EPSG:4326', tDef, originLonLat);
+        if (!originProj) {
+          resPt = [coords[0], coords[1]];
+        } else {
+          resPt = [
+            originProj[0] + groundEastMeters / model.unitToMeter,
+            originProj[1] + groundNorthMeters / model.unitToMeter,
+          ];
+        }
       }
     } else if (tDef === 'PLAN') {
-      // Source CRS to Plan inches relative to origin
-      let srcMeters;
-      if (sDef === 'EPSG:3857') {
-        srcMeters = [coords[0], coords[1]];
-      } else {
-        srcMeters = safeProj4(sDef, 'EPSG:3857', [coords[0], coords[1]]);
-      }
-      const originLonLat = getPlanOrigin(targetCRS);
-      const originMeters = safeProj4('EPSG:4326', 'EPSG:3857', originLonLat);
+      const originLonLat = resolvePlanOrigin(sourceCRS, targetCRS);
+      const model = getCRSProjectionModel(sDef);
 
-      const xInches = (srcMeters[0] - originMeters[0]) / INCH_TO_METER;
-      const yInches = -(srcMeters[1] - originMeters[1]) / INCH_TO_METER;
-      resPt = [xInches, yInches];
+      if (model.kind === 'longlat' || model.kind === 'merc') {
+        const srcMerc =
+          sDef === 'EPSG:3857'
+            ? [coords[0], coords[1]]
+            : tryProj4(sDef, 'EPSG:3857', [coords[0], coords[1]]);
+        if (!srcMerc) {
+          resPt = [coords[0], coords[1]];
+        } else {
+          const cosLat = Math.max(1e-6, Math.cos((originLonLat[1] * Math.PI) / 180));
+          const originMerc = safeProj4('EPSG:4326', 'EPSG:3857', originLonLat);
+          const xInches = ((srcMerc[0] - originMerc[0]) * cosLat) / INCH_TO_METER;
+          const yInches = -((srcMerc[1] - originMerc[1]) * cosLat) / INCH_TO_METER;
+          resPt = [xInches, yInches];
+        }
+      } else {
+        const originProj = tryProj4('EPSG:4326', sDef, originLonLat);
+        if (!originProj) {
+          resPt = [coords[0], coords[1]];
+        } else {
+          const xMeters = (coords[0] - originProj[0]) * model.unitToMeter;
+          const yMeters = (coords[1] - originProj[1]) * model.unitToMeter;
+          resPt = [xMeters / INCH_TO_METER, -yMeters / INCH_TO_METER];
+        }
+      }
     } else {
       // Standard CRS to CRS conversion via proj4
       resPt = safeProj4(sDef, tDef, [coords[0], coords[1]]);
@@ -408,8 +645,20 @@ export function worldfileToAffineMatrix(
   if (!parsed) return [1, 0, 0, 1, 0, 0];
 
   const [A, D, B, E, C, F] = parsed;
+  const sDef = resolveCRSDef(sourceCRS);
+  const tDef = resolveCRSDef(targetCRS);
 
-  if (sourceCRS === targetCRS || sourceCRS === 'PLAN') {
+  if (sDef === 'PLAN' && tDef === 'PLAN') {
+    const sOrig = extractExplicitOrigin(sourceCRS);
+    const tOrig = extractExplicitOrigin(targetCRS);
+    if (
+      !sOrig ||
+      !tOrig ||
+      (Math.abs(sOrig[0] - tOrig[0]) < 1e-12 && Math.abs(sOrig[1] - tOrig[1]) < 1e-12)
+    ) {
+      return [A, D, B, E, C, F];
+    }
+  } else if (sDef === tDef) {
     return [A, D, B, E, C, F];
   }
 
@@ -529,16 +778,79 @@ export function getRoomBoundingBox(points) {
   return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
 }
 
-export function polygonArea(points) {
+export function getBounds(pts) {
+  let minX = Infinity,
+    minY = Infinity,
+    maxX = -Infinity,
+    maxY = -Infinity;
+  if (Array.isArray(pts)) {
+    for (const p of pts) {
+      if (!p) continue;
+      const x = p.x ?? p[0];
+      const y = p.y ?? p[1];
+      if (x < minX) minX = x;
+      if (y < minY) minY = y;
+      if (x > maxX) maxX = x;
+      if (y > maxY) maxY = y;
+    }
+  } else if (pts && typeof pts === 'object') {
+    minX = pts.x ?? pts.minX ?? 0;
+    minY = pts.y ?? pts.minY ?? 0;
+    maxX = pts.w !== undefined ? minX + pts.w : (pts.maxX ?? minX);
+    maxY = pts.h !== undefined ? minY + pts.h : (pts.maxY ?? minY);
+  }
+  return { minX, minY, maxX, maxY };
+}
+
+export function boundsOverlap(a, b, eps = 0.001) {
+  if (!a || !b) return false;
+  return (
+    a.minX < b.maxX + eps && a.maxX > b.minX - eps && a.minY < b.maxY + eps && a.maxY > b.minY - eps
+  );
+}
+
+export function lineIntersection(a1, a2, b1, b2) {
+  if (!a1 || !a2 || !b1 || !b2) return null;
+  const a1x = a1.x ?? a1[0];
+  const a1y = a1.y ?? a1[1];
+  const a2x = a2.x ?? a2[0];
+  const a2y = a2.y ?? a2[1];
+  const b1x = b1.x ?? b1[0];
+  const b1y = b1.y ?? b1[1];
+  const b2x = b2.x ?? b2[0];
+  const b2y = b2.y ?? b2[1];
+
+  const dx1 = a2x - a1x;
+  const dy1 = a2y - a1y;
+  const dx2 = b2x - b1x;
+  const dy2 = b2y - b1y;
+
+  const denom = dx1 * dy2 - dy1 * dx2;
+  if (Math.abs(denom) < 1e-9) return null;
+
+  const t1 = ((b1x - a1x) * dy2 - (b1y - a1y) * dx2) / denom;
+  return {
+    x: a1x + t1 * dx1,
+    y: a1y + t1 * dy1,
+  };
+}
+
+export function polygonArea(points, signed = false) {
   if (!points || points.length < 3) return 0;
   let area = 0;
   const n = points.length;
   for (let i = 0; i < n; i++) {
     const j = (i + 1) % n;
-    area += points[i].x * points[j].y;
-    area -= points[j].x * points[i].y;
+    const pi = points[i];
+    const pj = points[j];
+    const xi = pi.x ?? pi[0];
+    const yi = pi.y ?? pi[1];
+    const xj = pj.x ?? pj[0];
+    const yj = pj.y ?? pj[1];
+    area += xi * yj - xj * yi;
   }
-  return Math.abs(area) / 2;
+  const signedArea = area / 2 || 0;
+  return signed ? signedArea : Math.abs(signedArea);
 }
 
 export function polygonPerimeter(points) {
@@ -575,43 +887,72 @@ export function polygonCentroid(points) {
   if (points.length === 2)
     return { x: (points[0].x + points[1].x) / 2, y: (points[0].y + points[1].y) / 2 };
 
-  let area = 0;
   let cx = 0;
   let cy = 0;
+  let signedArea = 0;
   const n = points.length;
+
   for (let i = 0; i < n; i++) {
-    const j = (i + 1) % n;
-    const factor = points[i].x * points[j].y - points[j].x * points[i].y;
-    area += factor;
-    cx += (points[i].x + points[j].x) * factor;
-    cy += (points[i].y + points[j].y) * factor;
+    const x0 = points[i].x;
+    const y0 = points[i].y;
+    const x1 = points[(i + 1) % n].x;
+    const y1 = points[(i + 1) % n].y;
+    const a = x0 * y1 - x1 * y0;
+    signedArea += a;
+    cx += (x0 + x1) * a;
+    cy += (y0 + y1) * a;
   }
-  area = area / 2;
-  if (Math.abs(area) >= 1e-6) {
-    cx = cx / (6 * area);
-    cy = cy / (6 * area);
-    const pt = { x: cx, y: cy };
-    if (pointInPolygon(pt, points)) {
-      return pt;
+
+  signedArea *= 0.5;
+  if (Math.abs(signedArea) < 1e-6) {
+    let sx = 0,
+      sy = 0;
+    for (const p of points) {
+      sx += p.x;
+      sy += p.y;
     }
+    return { x: sx / n, y: sy / n };
   }
 
-  const bbox = getRoomBoundingBox(points);
-  const mid = { x: bbox.x + bbox.w / 2, y: bbox.y + bbox.h / 2 };
-  if (pointInPolygon(mid, points)) {
-    return mid;
+  cx /= 6 * signedArea;
+  cy /= 6 * signedArea;
+
+  const pt = { x: cx, y: cy };
+  if (!pointInPolygon(pt, points)) {
+    let bestDist = Infinity;
+    let bestPt = pt;
+    for (let i = 0; i < n; i++) {
+      const mid = {
+        x: (points[i].x + points[(i + 1) % n].x) / 2,
+        y: (points[i].y + points[(i + 1) % n].y) / 2,
+      };
+      if (pointInPolygon(mid, points)) {
+        const d = Math.hypot(mid.x - cx, mid.y - cy);
+        if (d < bestDist) {
+          bestDist = d;
+          bestPt = mid;
+        }
+      }
+    }
+    if (bestDist < Infinity) return bestPt;
+
+    const bbox = getRoomBoundingBox(points);
+    const mid = { x: bbox.x + bbox.w / 2, y: bbox.y + bbox.h / 2 };
+    if (pointInPolygon(mid, points)) return mid;
+
+    let sx = 0,
+      sy = 0;
+    for (const p of points) {
+      sx += p.x;
+      sy += p.y;
+    }
+    const avg = { x: sx / n, y: sy / n };
+    if (pointInPolygon(avg, points)) return avg;
+
+    return points[0];
   }
 
-  let sx = 0,
-    sy = 0;
-  for (const p of points) {
-    sx += p.x;
-    sy += p.y;
-  }
-  const avg = { x: sx / n, y: sy / n };
-  if (pointInPolygon(avg, points)) return avg;
-
-  return points[0];
+  return pt;
 }
 
 /** Wall segment of a room. `t` offsets run along the edge from start to end vertex. */
@@ -673,6 +1014,75 @@ export function wallSeg(room, wall) {
 }
 
 export const wallLength = (room, wall) => wallSeg(room, wall).len;
+
+export function getWallBulge(room, wall) {
+  if (!room) return 0;
+  const pts = getRoomPoints(room);
+  const idx = resolveWallIndex(wall) % pts.length;
+  const wallKey = pts.length === 4 ? LEGACY_WALL_NAMES[idx] : `${idx}`;
+  if (room.bulges) {
+    if (typeof room.bulges[wall] === 'number') return room.bulges[wall];
+    if (typeof room.bulges[wallKey] === 'number') return room.bulges[wallKey];
+    if (Array.isArray(room.bulges) && typeof room.bulges[idx] === 'number') return room.bulges[idx];
+    if (typeof room.bulges[idx] === 'number') return room.bulges[idx];
+  }
+  const rawPts = room.points || room.corners || room.vertices;
+  if (Array.isArray(rawPts) && typeof rawPts[idx]?.bulge === 'number') {
+    return rawPts[idx].bulge;
+  }
+  return 0;
+}
+
+export function getWallEdgeSegment(room, wall) {
+  const pts = getRoomPoints(room);
+  const idx = resolveWallIndex(wall) % pts.length;
+  const start = pts[idx];
+  const end = pts[(idx + 1) % pts.length];
+  const chordLen = Math.hypot(end.x - start.x, end.y - start.y);
+  const wallKey = pts.length === 4 ? LEGACY_WALL_NAMES[idx] : `${idx}`;
+  const bulge = getWallBulge(room, wall);
+  return { start, end, chordLen, bulge, index: idx, wall: wallKey };
+}
+
+export function wallArcLength(room, wall) {
+  if (!room) return 0;
+  const s = wallSeg(room, wall);
+  if (s.len <= 0) return 0;
+
+  const rawPts = room.points || room.corners || room.vertices;
+  const points = Array.isArray(rawPts) && rawPts.length >= 2 ? rawPts : getRoomPoints(room);
+  const n = points.length;
+  if (n === 0) return s.len;
+
+  const idx = ((resolveWallIndex(wall) % n) + n) % n;
+  const wallName = n === 4 ? LEGACY_WALL_NAMES[idx] : `${idx}`;
+
+  let bulge = 0;
+  if (room.bulges) {
+    if (typeof room.bulges[wall] === 'number' && room.bulges[wall] !== 0) {
+      bulge = room.bulges[wall];
+    } else if (typeof room.bulges[wallName] === 'number' && room.bulges[wallName] !== 0) {
+      bulge = room.bulges[wallName];
+    } else if (
+      Array.isArray(room.bulges) &&
+      typeof room.bulges[idx] === 'number' &&
+      room.bulges[idx] !== 0
+    ) {
+      bulge = room.bulges[idx];
+    } else if (typeof room.bulges[idx] === 'number' && room.bulges[idx] !== 0) {
+      bulge = room.bulges[idx];
+    }
+  }
+  if (!bulge && typeof points[idx]?.bulge === 'number') {
+    bulge = points[idx].bulge;
+  }
+
+  if (!Number.isFinite(bulge) || bulge === 0) return s.len;
+
+  const start = { x: s.ax, y: s.ay };
+  const end = { x: s.ax + s.dx * s.len, y: s.ay + s.dy * s.len };
+  return getArcParameters(start, end, bulge).arcLength;
+}
 
 export function polygonOffset(pts, distance) {
   if (!pts || pts.length < 3) return pts;
@@ -796,7 +1206,7 @@ export function getRoomClearSpan(room) {
 
       // Ray: P + lambda * (nx, ny)
       for (let j = 0; j < m; j++) {
-        if (j === i) continue;
+        if (j === i || (m > 3 && (j === (i + 1) % m || j === (i - 1 + m) % m))) continue;
         const A = innerPts[j];
         const B = innerPts[(j + 1) % m];
         const wx = B.x - A.x;
@@ -858,31 +1268,15 @@ export function lineSegmentsIntersect(p1, p2, p3, p4) {
   return ccw(p1, p3, p4) !== ccw(p2, p3, p4) && ccw(p1, p2, p3) !== ccw(p1, p2, p4);
 }
 
-export function polygonsOverlap(polyA, polyB) {
+export function polygonsOverlap(polyA, polyB, eps = EPS) {
   if (!polyA || !polyB || polyA.length < 3 || polyB.length < 3) return false;
-  const boxA = getRoomBoundingBox(polyA);
-  const boxB = getRoomBoundingBox(polyB);
-  if (!rectsOverlap(boxA, boxB, EPS)) return false;
+  const tessA = tessellateRoomPolygon(polyA);
+  const tessB = tessellateRoomPolygon(polyB);
+  const boxA = getRoomBoundingBox(tessA);
+  const boxB = getRoomBoundingBox(tessB);
+  if (!rectsOverlap(boxA, boxB, eps)) return false;
 
-  for (const p of polyA) {
-    if (pointInPolygon(p, polyB)) return true;
-  }
-  for (const p of polyB) {
-    if (pointInPolygon(p, polyA)) return true;
-  }
-
-  const nA = polyA.length;
-  const nB = polyB.length;
-  for (let i = 0; i < nA; i++) {
-    const a1 = polyA[i];
-    const a2 = polyA[(i + 1) % nA];
-    for (let j = 0; j < nB; j++) {
-      const b1 = polyB[j];
-      const b2 = polyB[(j + 1) % nB];
-      if (lineSegmentsIntersect(a1, a2, b1, b2)) return true;
-    }
-  }
-  return false;
+  return polygonsOverlapOpenInterior(tessA, tessB, eps);
 }
 
 export const rectInside = (inner, outer, eps = 0.01) =>
@@ -892,14 +1286,17 @@ export const rectInside = (inner, outer, eps = 0.01) =>
   inner.y + inner.h <= outer.y + outer.h + eps;
 
 export function pointInPolygon(p, polygon) {
+  if (!p || !polygon || polygon.length < 3) return false;
   let inside = false;
+  const px = p.x ?? p[0];
+  const py = p.y ?? p[1];
   const n = polygon.length;
   for (let i = 0, j = n - 1; i < n; j = i++) {
-    const xi = polygon[i].x,
-      yi = polygon[i].y;
-    const xj = polygon[j].x,
-      yj = polygon[j].y;
-    const intersect = yi > p.y !== yj > p.y && p.x < ((xj - xi) * (p.y - yi)) / (yj - yi) + xi;
+    const xi = polygon[i].x ?? polygon[i][0];
+    const yi = polygon[i].y ?? polygon[i][1];
+    const xj = polygon[j].x ?? polygon[j][0];
+    const yj = polygon[j].y ?? polygon[j][1];
+    const intersect = yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi) + xi;
     if (intersect) inside = !inside;
   }
   return inside;
@@ -908,21 +1305,14 @@ export function pointInPolygon(p, polygon) {
 /** Rooms may touch edge-to-edge but never overlap. */
 export function roomsOverlap(a, b) {
   if (!a || !b) return false;
-  const polyA = getRoomPoints(a);
-  const polyB = getRoomPoints(b);
+  const polyA = tessellateRoomPolygon(getRoomPoints(a), a.bulges);
+  const polyB = tessellateRoomPolygon(getRoomPoints(b), b.bulges);
   // Quick bounding box check
   const boxA = getRoomBoundingBox(polyA);
   const boxB = getRoomBoundingBox(polyB);
   if (!rectsOverlap(boxA, boxB, EPS)) return false;
 
-  // Check vertex inside other polygon
-  for (const pt of polyA) {
-    if (pointInPolygon(pt, polyB)) return true;
-  }
-  for (const pt of polyB) {
-    if (pointInPolygon(pt, polyA)) return true;
-  }
-  return rectsOverlap(boxA, boxB, EPS);
+  return polygonsOverlapOpenInterior(polyA, polyB, EPS);
 }
 
 /** World point of wall-offset `t` plus `depth` inches toward the room interior. */
@@ -1033,11 +1423,34 @@ export function intersectInterval(intervals, [s0, s1]) {
   return out;
 }
 
-/** Footprint rect of a floor item (rotations are multiples of 90). */
+/** Footprint rect of a floor item (supports arbitrary rotation and scale). */
 export function footprint(item, def) {
-  const swap = item.rot % 180 !== 0;
-  const w = swap ? def.d : def.w;
-  const d = swap ? def.w : def.d;
+  const sx =
+    typeof item.scale === 'number' && Number.isFinite(item.scale)
+      ? item.scale
+      : Number.isFinite(item.scale?.x)
+        ? item.scale.x
+        : 1;
+  const sy =
+    typeof item.scale === 'number' && Number.isFinite(item.scale)
+      ? item.scale
+      : Number.isFinite(item.scale?.y)
+        ? item.scale.y
+        : sx;
+  const rot = (((item.rot || 0) % 360) + 360) % 360;
+  const w0 = def.w * sx;
+  const d0 = def.d * sy;
+  if (rot % 90 === 0) {
+    const swap = rot % 180 !== 0;
+    const w = swap ? d0 : w0;
+    const d = swap ? w0 : d0;
+    return { x: item.x - w / 2, y: item.y - d / 2, w, h: d };
+  }
+  const rad = (rot * Math.PI) / 180;
+  const cos = Math.abs(Math.cos(rad));
+  const sin = Math.abs(Math.sin(rad));
+  const w = w0 * cos + d0 * sin;
+  const d = w0 * sin + d0 * cos;
   return { x: item.x - w / 2, y: item.y - d / 2, w, h: d };
 }
 
@@ -1089,15 +1502,10 @@ export function extractRoomEdges(rooms) {
     } else {
       const roomPts = getRoomPoints(r);
       for (let i = 0; i < roomPts.length; i++) {
-        const s = wallSeg(r, i);
-        const start = { x: s.ax, y: s.ay };
-        const end = { x: s.ax + s.dx * s.len, y: s.ay + s.dy * s.len };
+        const start = roomPts[i];
+        const end = roomPts[(i + 1) % roomPts.length];
         const wall = roomPts.length === 4 ? LEGACY_WALL_NAMES[i] : `${i}`;
-        let bulge = 0;
-        if (r.bulges) {
-          if (typeof r.bulges[wall] === 'number') bulge = r.bulges[wall];
-          else if (Array.isArray(r.bulges) && typeof r.bulges[i] === 'number') bulge = r.bulges[i];
-        }
+        const bulge = getWallBulge(r, i);
         edges.push({ start, end, bulge, index: index++, roomId: r.id, wall, edgeIndex: i });
       }
     }
@@ -1200,8 +1608,9 @@ export function polygonMinClearanceWidth(points) {
 }
 
 export function interiorPolygonData(room, wallThickness = WT) {
+  const pts = getRoomPoints(room);
   const points = interiorPolygon(room, wallThickness);
-  const centroid = polygonCentroid(points);
+  const centroid = polygonCentroid(pts);
   const minWidth = polygonMinClearanceWidth(points);
   return {
     points,

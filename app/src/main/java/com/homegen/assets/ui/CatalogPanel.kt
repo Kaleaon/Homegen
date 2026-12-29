@@ -42,6 +42,8 @@ import com.homegen.assets.model.CatalogEntry
 import com.homegen.assets.model.MaterialEntry
 import com.homegen.assets.model.PlaceableEntry
 import com.ktheme.android.LocalKthemeSemanticColors
+import com.ktheme.android.ui.KthemeText
+import com.ktheme.android.ui.KthemeTextVariant
 
 @Composable
 fun CatalogPanel(
@@ -55,14 +57,29 @@ fun CatalogPanel(
     var selectedCategory by remember { mutableStateOf(CatalogCategory.ALL) }
     var filterByStyle by remember(activeStyleTag) { mutableStateOf(activeStyleTag != null) }
 
-    val entries = remember(search, selectedCategory, catalog, filterByStyle, activeStyleTag) {
-        val baseEntries = repository.filterEntries(catalog, search, selectedCategory)
+    val styleFilteredEntries = remember(catalog, filterByStyle, activeStyleTag, repository) {
         if (filterByStyle && activeStyleTag != null) {
-            baseEntries.filter { entry ->
-                entry.tags.any { it.lowercase() == activeStyleTag.lowercase() }
+            repository.filterByStyleTag(catalog, activeStyleTag)
+        } else {
+            null
+        }
+    }
+    val styleFilteredSet = remember(styleFilteredEntries) {
+        styleFilteredEntries?.toHashSet()
+    }
+
+    val entries = remember(search, selectedCategory, catalog, styleFilteredEntries, styleFilteredSet, repository) {
+        if (styleFilteredEntries != null) {
+            when {
+                styleFilteredEntries.isEmpty() -> emptyList()
+                search.isBlank() && selectedCategory == CatalogCategory.ALL -> styleFilteredEntries
+                else -> {
+                    val allowedEntries = styleFilteredSet.orEmpty()
+                    repository.filterEntries(catalog, search, selectedCategory).filter { it in allowedEntries }
+                }
             }
         } else {
-            baseEntries
+            repository.filterEntries(catalog, search, selectedCategory)
         }
     }
 
@@ -293,16 +310,16 @@ fun EmptyCatalogState(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
-        Text(
+        KthemeText(
             text = "No Items Found",
             style = MaterialTheme.typography.titleMedium,
-            color = MaterialTheme.colorScheme.onBackground,
+            variant = KthemeTextVariant.Primary,
         )
         Spacer(modifier = Modifier.height(8.dp))
-        Text(
+        KthemeText(
             text = message,
             style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            variant = KthemeTextVariant.Muted,
             textAlign = TextAlign.Center,
         )
         Spacer(modifier = Modifier.height(16.dp))

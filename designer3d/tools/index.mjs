@@ -1,11 +1,38 @@
-import { InteractionLayer } from './interactionLayer.mjs';
+import {
+  InteractionLayer,
+  parseExplicitLengthInches,
+  computeVectorAngle,
+  computeVertexFromAngle,
+} from './interactionLayer.mjs';
 import { createGridSettings, DEFAULT_GRID_SETTINGS, quantize } from './gridSettings.mjs';
 import { SNAP_MODES, SnapModeState } from './snapModes.mjs';
-import { TransformGizmo } from './transformGizmos.mjs';
+import {
+  TransformGizmo,
+  parseCoordinateInput,
+  normalizeRotationDegrees,
+  clampPositionToBounds,
+} from './transformGizmos.mjs';
 import { RoomDrawingTool } from './roomDrawingTool.mjs';
-import { validatePlacement, createPlacementFeedback } from './collision.mjs';
-import { buildToggleViewModel, SNAP_TOGGLE_DEFINITIONS } from './uiSnapToggles.mjs';
-import { getSnappedPoint, snapAngle } from './snapping.mjs';
+import {
+  validatePlacement,
+  createPlacementFeedback,
+  polygonsOverlapOpenInterior,
+  tessellateRoomPolygon,
+} from './collision.mjs';
+import {
+  buildToggleViewModel,
+  buildGridSettingsViewModel,
+  isValidGridIncrement,
+  SNAP_TOGGLE_DEFINITIONS,
+} from './uiSnapToggles.mjs';
+import {
+  getSnappedPoint,
+  snapAngle,
+  snapToAngle,
+  parseExplicitAngleDegrees,
+  EdgeSpatialIndex,
+  createEdgeSpatialIndex,
+} from './snapping.mjs';
 import {
   getSnappedPoint3D,
   distance3D,
@@ -25,23 +52,50 @@ import {
   validateRoomDimensions,
   fmtDimensionText,
   fmtLenInches,
+  fmtAngleDegrees,
 } from './constraintHandles.mjs';
+import {
+  arcPolygonEdges,
+  getArcParameters,
+  pointOnArc,
+  closestPointOnArc,
+  tessellateArc,
+  sagittaFromBulge,
+  bulgeFromSagitta,
+  radiusFromBulge,
+  bulgeFromRadius,
+  parseCurveHudInput,
+} from './math2d.mjs';
 
 export {
   InteractionLayer,
+  parseExplicitLengthInches,
+  computeVectorAngle,
+  computeVertexFromAngle,
   createGridSettings,
   DEFAULT_GRID_SETTINGS,
   quantize,
   SNAP_MODES,
   SnapModeState,
   TransformGizmo,
+  parseCoordinateInput,
+  normalizeRotationDegrees,
+  clampPositionToBounds,
   RoomDrawingTool,
   validatePlacement,
   createPlacementFeedback,
+  polygonsOverlapOpenInterior,
+  tessellateRoomPolygon,
   buildToggleViewModel,
+  buildGridSettingsViewModel,
+  isValidGridIncrement,
   SNAP_TOGGLE_DEFINITIONS,
   getSnappedPoint,
   snapAngle,
+  snapToAngle,
+  parseExplicitAngleDegrees,
+  EdgeSpatialIndex,
+  createEdgeSpatialIndex,
   getSnappedPoint3D,
   distance3D,
   closestPointOnSegment3D,
@@ -58,4 +112,15 @@ export {
   validateRoomDimensions,
   fmtDimensionText,
   fmtLenInches,
+  fmtAngleDegrees,
+  arcPolygonEdges,
+  getArcParameters,
+  pointOnArc,
+  closestPointOnArc,
+  tessellateArc,
+  sagittaFromBulge,
+  bulgeFromSagitta,
+  radiusFromBulge,
+  bulgeFromRadius,
+  parseCurveHudInput,
 };

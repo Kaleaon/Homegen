@@ -1,6 +1,6 @@
 /**
  * Ktheme Web Components Wrapper for UI Controls
- * Defines <k-button>, <k-tab>, <k-card>, <k-input>, <k-select>
+ * Defines <k-button>, <k-tab>, <k-card>, <k-input>, <k-select>, <k-popover>, <k-kbd>
  */
 
 const KTHEME_STYLES = `
@@ -24,7 +24,7 @@ const BaseElement = typeof HTMLElement !== 'undefined' ? HTMLElement : class {};
 /**
  * <k-button>
  */
-export class KButton extends BaseElement {
+class KButton extends BaseElement {
   static get observedAttributes() {
     return ['disabled', 'primary', 'active', 'on', 'title', 'type'];
   }
@@ -72,6 +72,10 @@ export class KButton extends BaseElement {
           color: var(--ktheme-accent-ink, var(--accent-ink, #ffffff));
           border-color: var(--ktheme-accent, var(--accent, #2f6f5e));
         }
+        :host([disabled]) {
+          pointer-events: none;
+          cursor: default;
+        }
         :host([disabled]) button,
         button:disabled {
           opacity: 0.4;
@@ -93,6 +97,45 @@ export class KButton extends BaseElement {
       <button part="button" type="button"><slot></slot></button>
     `;
       this._btn = this.shadowRoot.querySelector('button');
+      if (this._btn && typeof this._btn.addEventListener === 'function') {
+        this._btn.addEventListener('click', (e) => {
+          if (this.disabled) {
+            if (typeof e.preventDefault === 'function') e.preventDefault();
+            if (typeof e.stopPropagation === 'function') e.stopPropagation();
+            return;
+          }
+          if (this.getAttribute('type') === 'submit') {
+            const form = typeof this.closest === 'function' ? this.closest('form') : null;
+            if (form) {
+              const requiredInputs =
+                typeof form.querySelectorAll === 'function'
+                  ? form.querySelectorAll('k-input[required]')
+                  : [];
+              for (const ki of requiredInputs) {
+                if (
+                  ki._input &&
+                  typeof ki._input.reportValidity === 'function' &&
+                  !ki._input.reportValidity()
+                ) {
+                  return;
+                }
+              }
+              if (typeof form.requestSubmit === 'function') {
+                form.requestSubmit();
+              } else if (typeof form.dispatchEvent === 'function') {
+                const submitEvt = new Event('submit', { bubbles: true, cancelable: true });
+                const notCancelled = form.dispatchEvent(submitEvt);
+                if (notCancelled && form.getAttribute?.('method') === 'dialog') {
+                  const dlg = typeof form.closest === 'function' ? form.closest('dialog') : null;
+                  if (dlg && typeof dlg.close === 'function') {
+                    dlg.close(this.getAttribute('value') || '');
+                  }
+                }
+              }
+            }
+          }
+        });
+      }
     }
   }
 
@@ -154,6 +197,22 @@ export class KButton extends BaseElement {
     if (this.disabled) return;
     if (this._btn) this._btn.click();
   }
+
+  focus(options) {
+    if (this._btn && typeof this._btn.focus === 'function') {
+      this._btn.focus(options);
+    } else if (typeof super.focus === 'function') {
+      super.focus(options);
+    }
+  }
+
+  blur() {
+    if (this._btn && typeof this._btn.blur === 'function') {
+      this._btn.blur();
+    } else if (typeof super.blur === 'function') {
+      super.blur();
+    }
+  }
 }
 
 /**
@@ -167,12 +226,15 @@ export class KInput extends BaseElement {
       'placeholder',
       'disabled',
       'readonly',
+      'required',
+      'autofocus',
       'min',
       'max',
       'step',
       'accept',
       'aria-label',
       'aria-labelledby',
+      'aria-valuetext',
     ];
   }
 
@@ -202,9 +264,25 @@ export class KInput extends BaseElement {
           outline: none;
           transition: border-color 0.15s;
         }
+        input[type="color"] {
+          height: 30px;
+          padding: 2px 4px;
+          cursor: pointer;
+        }
+        input[type="range"] {
+          padding: 4px 0;
+          border: none;
+          background: transparent;
+          cursor: pointer;
+          accent-color: var(--ktheme-accent, var(--accent, #2f6f5e));
+        }
         input:hover,
         input:focus {
           border-color: var(--ktheme-accent, var(--accent, #2f6f5e));
+        }
+        :host(.invalid) input,
+        :host(.error) input {
+          border-color: var(--ktheme-critical, var(--err, #c43b3b));
         }
         input:disabled {
           opacity: 0.5;
@@ -226,8 +304,11 @@ export class KInput extends BaseElement {
     `;
       this._input = this.shadowRoot.querySelector('input');
 
-      this._input.addEventListener('input', () => {
-        this.setAttribute('value', this._input.value);
+      this._input.addEventListener('input', (e) => {
+        if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+        if (this._input.type !== 'file') {
+          this.setAttribute('value', this._input.value);
+        }
         this.dispatchEvent(
           new CustomEvent('input', {
             bubbles: true,
@@ -238,7 +319,9 @@ export class KInput extends BaseElement {
       });
 
       this._input.addEventListener('change', () => {
-        this.setAttribute('value', this._input.value);
+        if (this._input.type !== 'file') {
+          this.setAttribute('value', this._input.value);
+        }
         this.dispatchEvent(
           new CustomEvent('change', {
             bubbles: true,
@@ -246,6 +329,33 @@ export class KInput extends BaseElement {
             detail: { value: this._input.value },
           })
         );
+      });
+
+      this._input.addEventListener('keydown', (e) => {
+        if (e && e.key === 'Enter' && this._input.type !== 'file') {
+          const form = typeof this.closest === 'function' ? this.closest('form') : null;
+          if (form) {
+            if (
+              this._input.required &&
+              typeof this._input.reportValidity === 'function' &&
+              !this._input.reportValidity()
+            ) {
+              return;
+            }
+            if (typeof form.requestSubmit === 'function') {
+              if (typeof e.preventDefault === 'function') e.preventDefault();
+              form.requestSubmit();
+            } else if (typeof form.dispatchEvent === 'function') {
+              if (typeof e.preventDefault === 'function') e.preventDefault();
+              const submitEvt = new Event('submit', { bubbles: true, cancelable: true });
+              const notCancelled = form.dispatchEvent(submitEvt);
+              if (notCancelled && form.getAttribute?.('method') === 'dialog') {
+                const dlg = typeof form.closest === 'function' ? form.closest('dialog') : null;
+                if (dlg && typeof dlg.close === 'function') dlg.close();
+              }
+            }
+          }
+        }
       });
     }
   }
@@ -270,6 +380,7 @@ export class KInput extends BaseElement {
       'accept',
       'aria-label',
       'aria-labelledby',
+      'aria-valuetext',
     ];
     for (const a of attrs) {
       if (this.hasAttribute(a)) {
@@ -278,11 +389,17 @@ export class KInput extends BaseElement {
         this._input.removeAttribute(a);
       }
     }
-    if (this.hasAttribute('value') && this._input.value !== this.getAttribute('value')) {
+    if (this._input.type === 'file') {
+      if (this.hasAttribute('value') && this.getAttribute('value') === '') {
+        this._input.value = '';
+      }
+    } else if (this.hasAttribute('value') && this._input.value !== this.getAttribute('value')) {
       this._input.value = this.getAttribute('value');
     }
     this._input.disabled = this.hasAttribute('disabled');
     this._input.readOnly = this.hasAttribute('readonly');
+    this._input.required = this.hasAttribute('required');
+    this._input.autofocus = this.hasAttribute('autofocus');
   }
 
   get value() {
@@ -291,10 +408,21 @@ export class KInput extends BaseElement {
 
   set value(val) {
     const strVal = val == null ? '' : String(val);
+    if (this._input && this._input.type === 'file') {
+      if (strVal === '') {
+        this.removeAttribute('value');
+        this._input.value = '';
+      }
+      return;
+    }
     this.setAttribute('value', strVal);
     if (this._input) {
       this._input.value = strVal;
     }
+  }
+
+  get files() {
+    return this._input ? this._input.files : null;
   }
 
   get disabled() {
@@ -346,7 +474,7 @@ export class KInput extends BaseElement {
 /**
  * <k-tab>
  */
-export class KTab extends BaseElement {
+class KTab extends BaseElement {
   static get observedAttributes() {
     return ['active', 'selected', 'disabled', 'data-tab'];
   }
@@ -454,12 +582,28 @@ export class KTab extends BaseElement {
     if (this.hasAttribute('disabled')) return;
     if (this._btn) this._btn.click();
   }
+
+  focus(options) {
+    if (this._btn && typeof this._btn.focus === 'function') {
+      this._btn.focus(options);
+    } else if (typeof super.focus === 'function') {
+      super.focus(options);
+    }
+  }
+
+  blur() {
+    if (this._btn && typeof this._btn.blur === 'function') {
+      this._btn.blur();
+    } else if (typeof super.blur === 'function') {
+      super.blur();
+    }
+  }
 }
 
 /**
  * <k-card>
  */
-export class KCard extends BaseElement {
+class KCard extends BaseElement {
   static get observedAttributes() {
     return ['active', 'selected', 'primary', 'disabled'];
   }
@@ -619,7 +763,8 @@ export class KSelect extends BaseElement {
           z-index: 1;
         }
       </style>
-      <select part="select"><slot></slot></select>
+      <select part="select"></select>
+      <slot hidden></slot>
     `;
       this._select = this.shadowRoot.querySelector('select');
       this._slot = this.shadowRoot.querySelector('slot');
@@ -657,15 +802,30 @@ export class KSelect extends BaseElement {
   }
 
   _syncChildOptions() {
-    if (!this._select) return;
+    if (!this._select || typeof this.querySelectorAll !== 'function') return;
     const lightOptions = Array.from(this.querySelectorAll('option'));
-    if (lightOptions.length > 0) {
-      if (this._select.options.length !== lightOptions.length) {
-        this._select.innerHTML = '';
-        for (const opt of lightOptions) {
-          const clone = opt.cloneNode(true);
-          this._select.appendChild(clone);
-        }
+    const shadowOptions = Array.from(this._select.options || []);
+    const same =
+      lightOptions.length === shadowOptions.length &&
+      lightOptions.every(
+        (opt, idx) =>
+          shadowOptions[idx] &&
+          opt.value === shadowOptions[idx].value &&
+          opt.textContent === shadowOptions[idx].textContent &&
+          opt.disabled === shadowOptions[idx].disabled
+      );
+    if (!same) {
+      const prevAttrVal = this.hasAttribute('value') ? this.getAttribute('value') : null;
+      this._select.innerHTML = '';
+      for (const opt of lightOptions) {
+        const clone = opt.cloneNode(true);
+        this._select.appendChild(clone);
+      }
+      const nextOptions = Array.from(this._select.options || []);
+      if (prevAttrVal !== null && nextOptions.some((o) => o.value === prevAttrVal)) {
+        this._select.value = prevAttrVal;
+      } else if (prevAttrVal !== null && nextOptions.length > 0) {
+        this.setAttribute('value', this._select.value);
       }
     }
   }
@@ -683,14 +843,18 @@ export class KSelect extends BaseElement {
     this._select.disabled = this.hasAttribute('disabled');
     if (this.hasAttribute('value')) {
       const val = this.getAttribute('value');
-      if (this._select.value !== val) {
-        this._select.value = val;
+      const opts = Array.from(this._select.options || []);
+      if (opts.length === 0 || opts.some((o) => o.value === val)) {
+        if (this._select.value !== val) {
+          this._select.value = val;
+        }
       }
     }
   }
 
   get value() {
-    if (this._select && this._select.options.length > 0) {
+    this._syncChildOptions();
+    if (this._select && this._select.options && this._select.options.length > 0) {
       return this._select.value;
     }
     return this.getAttribute('value') || '';
@@ -699,6 +863,7 @@ export class KSelect extends BaseElement {
   set value(val) {
     const strVal = val == null ? '' : String(val);
     this.setAttribute('value', strVal);
+    this._syncChildOptions();
     if (this._select) {
       this._select.value = strVal;
     }
@@ -841,6 +1006,18 @@ export class KPopover extends BaseElement {
     if (typeof e.stopPropagation === 'function') {
       e.stopPropagation();
     }
+    const trigger = this._getTriggerElement();
+    if (
+      (typeof this.hasAttribute === 'function' && this.hasAttribute('disabled')) ||
+      (trigger &&
+        (trigger.disabled ||
+          (typeof trigger.hasAttribute === 'function' && trigger.hasAttribute('disabled'))))
+    ) {
+      if (typeof e.preventDefault === 'function') {
+        e.preventDefault();
+      }
+      return;
+    }
     this.open = !this.open;
   }
 
@@ -893,12 +1070,56 @@ export class KPopover extends BaseElement {
   }
 }
 
+/**
+ * <k-kbd>
+ */
+export class KKbd extends BaseElement {
+  constructor() {
+    super();
+    if (typeof this.attachShadow === 'function') {
+      this.attachShadow({ mode: 'open' });
+      this.shadowRoot.innerHTML = `
+      <style>
+        ${KTHEME_STYLES}
+        :host {
+          display: inline-block;
+          box-sizing: border-box;
+          vertical-align: baseline;
+        }
+        :host([hidden]) {
+          display: none !important;
+        }
+        kbd {
+          display: inline-block;
+          padding: 2px 6px;
+          font-family: var(--font-family-mono);
+          font-size: var(--font-size-xs, 11px);
+          line-height: 1.2;
+          color: var(--ktheme-text);
+          background-color: var(--ktheme-bg-elevated);
+          border: 1px solid var(--ktheme-border);
+          border-radius: var(--radius-xs, 4px);
+          box-shadow: inset 0 -1px 0 rgba(0, 0, 0, 0.15);
+          box-sizing: border-box;
+        }
+      </style>
+      <kbd part="kbd"><slot></slot></kbd>
+    `;
+    }
+  }
+}
+
 // Register Custom Elements
-if (typeof customElements !== 'undefined') {
+if (
+  typeof customElements !== 'undefined' &&
+  typeof customElements.get === 'function' &&
+  typeof customElements.define === 'function'
+) {
   if (!customElements.get('k-button')) customElements.define('k-button', KButton);
   if (!customElements.get('k-input')) customElements.define('k-input', KInput);
   if (!customElements.get('k-select')) customElements.define('k-select', KSelect);
   if (!customElements.get('k-tab')) customElements.define('k-tab', KTab);
   if (!customElements.get('k-card')) customElements.define('k-card', KCard);
   if (!customElements.get('k-popover')) customElements.define('k-popover', KPopover);
+  if (!customElements.get('k-kbd')) customElements.define('k-kbd', KKbd);
 }

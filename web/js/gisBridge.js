@@ -4,84 +4,23 @@
  * variable segment setbacks, and site layer scene graph geometries.
  */
 
-import { reproject } from './geometry.js';
+import {
+  reproject,
+  getBounds,
+  boundsOverlap,
+  pointInPolygon,
+  lineIntersection,
+  polygonArea,
+} from './geometry.js';
+import {
+  normalizeCode,
+  isRegisteredEPSG,
+  getEPSGDefinition,
+  getCRSLinearUnitToInches,
+  METERS_TO_INCHES,
+} from './epsgRegistry.js';
 
-/**
- * 2D Minimum Bounding Rectangle helper.
- */
-export function getBounds(pts) {
-  let minX = Infinity,
-    minY = Infinity,
-    maxX = -Infinity,
-    maxY = -Infinity;
-  if (Array.isArray(pts)) {
-    for (const p of pts) {
-      const x = p.x !== undefined ? p.x : p[0];
-      const y = p.y !== undefined ? p.y : p[1];
-      if (x < minX) minX = x;
-      if (y < minY) minY = y;
-      if (x > maxX) maxX = x;
-      if (y > maxY) maxY = y;
-    }
-  } else if (pts && typeof pts === 'object') {
-    minX = pts.x ?? pts.minX ?? 0;
-    minY = pts.y ?? pts.minY ?? 0;
-    maxX = pts.w !== undefined ? minX + pts.w : (pts.maxX ?? minX);
-    maxY = pts.h !== undefined ? minY + pts.h : (pts.maxY ?? minY);
-  }
-  return { minX, minY, maxX, maxY };
-}
-
-export function boundsOverlap(a, b, eps = 0.001) {
-  return (
-    a.minX < b.maxX + eps && a.maxX > b.minX - eps && a.minY < b.maxY + eps && a.maxY > b.minY - eps
-  );
-}
-
-export function pointInPolygon(p, poly) {
-  let inside = false;
-  const px = p.x ?? p[0];
-  const py = p.y ?? p[1];
-  const n = poly.length;
-  for (let i = 0, j = n - 1; i < n; j = i++) {
-    const xi = poly[i].x ?? poly[i][0];
-    const yi = poly[i].y ?? poly[i][1];
-    const xj = poly[j].x ?? poly[j][0];
-    const yj = poly[j].y ?? poly[j][1];
-
-    const intersect = yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi) + xi;
-    if (intersect) inside = !inside;
-  }
-  return inside;
-}
-
-export function lineIntersection(a1, a2, b1, b2) {
-  const dx1 = a2.x - a1.x;
-  const dy1 = a2.y - a1.y;
-  const dx2 = b2.x - b1.x;
-  const dy2 = b2.y - b1.y;
-
-  const denom = dx1 * dy2 - dy1 * dx2;
-  if (Math.abs(denom) < 1e-9) return null;
-
-  const t1 = ((b1.x - a1.x) * dy2 - (b1.y - a1.y) * dx2) / denom;
-  return {
-    x: a1.x + t1 * dx1,
-    y: a1.y + t1 * dy1,
-  };
-}
-
-export function polygonArea(poly) {
-  let area = 0;
-  const n = poly.length;
-  for (let i = 0; i < n; i++) {
-    const j = (i + 1) % n;
-    const pi = poly[i];
-    const pj = poly[j];
-    area += pi.x * pj.y - pj.x * pi.y;
-  }
-  return area / 2;
-}
+export { getBounds, boundsOverlap, pointInPolygon, lineIntersection, polygonArea };
 
 /**
  * 2D R-tree spatial index implementation.
@@ -221,29 +160,47 @@ export class SpatialRTree {
 
     const roomBounds = getBounds(pts);
     const searchCandidates = this.search(roomBounds);
-    const candidates =
-      searchCandidates.length > 0 ? searchCandidates : this.items.map((i) => i.item);
+    if (searchCandidates.length === 0) {
+      const duration =
+        (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startTime;
+      if (duration > 5) {
+        console.warn(
+          `[GISBridge] Spatial query execution exceeded target time: ${duration.toFixed(2)}ms`
+        );
+      }
+      return [];
+    }
     const violations = [];
 
-    for (const cand of candidates) {
-      if (
-        cand.type === 'setbackBuffer' ||
+    const isSetbackItem = (cand) =>
+      cand &&
+      (cand.type === 'setbackBuffer' ||
         cand.type === 'gisSetbackBuffer' ||
-        cand.layerType === 'gisSetbackBuffer'
-      ) {
-        const innerPoly = cand.innerPoints || cand.innerPolygon;
+        cand.layerType === 'gisSetbackBuffer');
+    const isLotItem = (cand) =>
+      cand &&
+      (cand.type === 'lotLine' || cand.type === 'gisLotLine' || cand.layerType === 'gisLotLine');
 
-        // Check if any room vertex lies outside inner buildable polygon or inside setback buffer
+    const setbackCandidates = searchCandidates.filter(isSetbackItem);
+    const lotCandidates = searchCandidates.filter(isLotItem);
+
+    const buildableRings = [];
+    const seenBuildable = new Set();
+    for (const cand of setbackCandidates) {
+      if (Array.isArray(cand.rings) && cand.rings.length > 0) {
+        for (const ring of cand.rings) {
+          const ringInner = ring.innerPoints || ring.innerPolygon;
+          if (ringInner && ringInner.length >= 3 && !seenBuildable.has(ringInner)) {
+            seenBuildable.add(ringInner);
+            buildableRings.push({ id: ring.id || cand.id, innerPoly: ringInner });
+          }
+        }
+      } else {
+        const innerPoly = cand.innerPoints || cand.innerPolygon;
         if (innerPoly && innerPoly.length >= 3) {
-          for (const pt of pts) {
-            if (!pointInPolygon(pt, innerPoly)) {
-              violations.push({
-                type: 'setback-clearance',
-                featureId: cand.id,
-                msg: 'Room vertex extends into setback buffer zone.',
-              });
-              break;
-            }
+          if (!seenBuildable.has(innerPoly)) {
+            seenBuildable.add(innerPoly);
+            buildableRings.push({ id: cand.id, innerPoly });
           }
         } else if (cand.polygon && cand.polygon.length >= 3) {
           for (const pt of pts) {
@@ -257,24 +214,52 @@ export class SpatialRTree {
             }
           }
         }
-      } else if (
-        cand.type === 'lotLine' ||
-        cand.type === 'gisLotLine' ||
-        cand.layerType === 'gisLotLine'
-      ) {
-        const lotPoly = cand.points || cand.polygon;
-        if (lotPoly && lotPoly.length >= 3) {
-          for (const pt of pts) {
-            if (!pointInPolygon(pt, lotPoly)) {
-              violations.push({
-                type: 'lot-boundary-exceeded',
-                featureId: cand.id,
-                msg: 'Room extends outside property lot boundary.',
-              });
-              break;
-            }
+      }
+    }
+
+    if (buildableRings.length > 0) {
+      const insideAnyBuildable = buildableRings.some(({ innerPoly }) =>
+        pts.every((pt) => pointInPolygon(pt, innerPoly))
+      );
+      if (!insideAnyBuildable) {
+        violations.push({
+          type: 'setback-clearance',
+          featureId: buildableRings[0].id,
+          msg: 'Room vertex extends into setback buffer zone.',
+        });
+      }
+    }
+
+    const validLotRings = [];
+    const seenLot = new Set();
+    for (const cand of lotCandidates) {
+      if (Array.isArray(cand.rings) && cand.rings.length > 0) {
+        for (const ring of cand.rings) {
+          const ringPoly = ring.points || ring.polygon;
+          if (ringPoly && ringPoly.length >= 3 && !seenLot.has(ringPoly)) {
+            seenLot.add(ringPoly);
+            validLotRings.push({ id: ring.id || cand.id, lotPoly: ringPoly });
           }
         }
+      } else {
+        const lotPoly = cand.points || cand.polygon;
+        if (lotPoly && lotPoly.length >= 3 && !seenLot.has(lotPoly)) {
+          seenLot.add(lotPoly);
+          validLotRings.push({ id: cand.id, lotPoly });
+        }
+      }
+    }
+
+    if (validLotRings.length > 0) {
+      const insideAnyLot = validLotRings.some(({ lotPoly }) =>
+        pts.every((pt) => pointInPolygon(pt, lotPoly))
+      );
+      if (!insideAnyLot) {
+        violations.push({
+          type: 'lot-boundary-exceeded',
+          featureId: validLotRings[0].id,
+          msg: 'Room extends outside property lot boundary.',
+        });
       }
     }
 
@@ -290,12 +275,82 @@ export class SpatialRTree {
   }
 }
 
+const EARTH_RADIUS_M = 6378137;
+const DEG_TO_RAD = Math.PI / 180;
+const DEFAULT_SITE_ORIGIN = { longitude: -122.4194, latitude: 37.7749 };
+
+function lonLatToMercator(lon, lat) {
+  const clampedLat = Math.max(-89.999999, Math.min(89.999999, lat));
+  const rad = clampedLat * DEG_TO_RAD;
+  return [
+    lon * DEG_TO_RAD * EARTH_RADIUS_M,
+    Math.log(Math.tan(Math.PI / 4 + rad / 2)) * EARTH_RADIUS_M,
+  ];
+}
+
+function mercatorToLonLat(mx, my) {
+  const lon = mx / (DEG_TO_RAD * EARTH_RADIUS_M);
+  const lat = (2 * Math.atan(Math.exp(my / EARTH_RADIUS_M)) - Math.PI / 2) / DEG_TO_RAD;
+  return [lon, lat];
+}
+
+function resolveCRSCode(raw) {
+  if (!raw) return '';
+  if (typeof raw === 'number') {
+    return Number.isInteger(raw) && raw > 0 ? `EPSG:${raw}` : '';
+  }
+  if (typeof raw === 'object') {
+    return resolveCRSCode(raw.epsg || raw.code || raw.crs || raw.proj4 || '');
+  }
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const upper = trimmed.toUpperCase();
+  if (upper === 'PLAN' || upper === 'LOCAL' || upper === 'INCHES') return 'PLAN';
+  return normalizeCode(trimmed) || trimmed;
+}
+
+function normalizeOriginOption(raw) {
+  if (!raw) return null;
+  if (Array.isArray(raw) && raw.length >= 2) {
+    const lon = Number(raw[0]);
+    const lat = Number(raw[1]);
+    if (Number.isFinite(lon) && Number.isFinite(lat)) {
+      return { longitude: lon, latitude: lat };
+    }
+    return null;
+  }
+  if (typeof raw === 'object') {
+    const lon = Number(raw.longitude ?? raw.lon ?? raw.x);
+    const lat = Number(raw.latitude ?? raw.lat ?? raw.y);
+    if (Number.isFinite(lon) && Number.isFinite(lat)) {
+      return { longitude: lon, latitude: lat };
+    }
+  }
+  return null;
+}
+
+function normalizeOriginObject(origin) {
+  return normalizeOriginOption(origin);
+}
+
 /**
  * Coordinate projection converting GeoJSON to plan canvas coordinates (inches).
+ * Converts ground coordinates directly to true architectural plan inches (1 m = 39.3700787 in)
+ * unless targetBounds or options.fitToBounds is explicitly supplied.
  */
 export function projectGeoJSON(geojson, targetBounds = null, options = {}) {
-  const bounds = targetBounds || { x: 100, y: 100, w: 1000, h: 800 };
-  const crs = options.crs || geojson.crs?.properties?.name || 'EPSG:4326';
+  const sourceCRS =
+    resolveCRSCode(options.sourceCRS) ||
+    resolveCRSCode(geojson?.crs?.properties?.name) ||
+    resolveCRSCode(options.crs) ||
+    'EPSG:4326';
+  const crs = resolveCRSCode(options.crs) || sourceCRS || 'EPSG:4326';
+  const explicitOrigin = normalizeOriginOption(options.origin);
+
+  if (!geojson || typeof geojson !== 'object') {
+    return { crs, sourceCRS, origin: explicitOrigin, features: [], segments: [], layers: [] };
+  }
 
   let rawFeatures = [];
   if (geojson.type === 'FeatureCollection') {
@@ -303,183 +358,487 @@ export function projectGeoJSON(geojson, targetBounds = null, options = {}) {
   } else if (geojson.type === 'Feature') {
     rawFeatures = [geojson];
   } else if (
-    geojson.type === 'Polygon' ||
-    geojson.type === 'MultiPolygon' ||
-    geojson.type === 'LineString'
+    ['Polygon', 'MultiPolygon', 'LineString', 'MultiLineString', 'Point', 'MultiPoint'].includes(
+      geojson.type
+    )
   ) {
     rawFeatures = [{ type: 'Feature', geometry: geojson, properties: {} }];
   }
 
+  const filterValidCoords = (arr) =>
+    Array.isArray(arr)
+      ? arr.filter(
+          (c) => Array.isArray(c) && c.length >= 2 && Number.isFinite(c[0]) && Number.isFinite(c[1])
+        )
+      : [];
+
+  const hasValidRawPolygonRing = (rawRing) => {
+    const validCoords = filterValidCoords(rawRing);
+    if (validCoords.length < 3) return false;
+    const first = validCoords[0];
+    const last = validCoords[validCoords.length - 1];
+    const isClosed = first[0] === last[0] && first[1] === last[1];
+    const distinctCount = isClosed ? validCoords.length - 1 : validCoords.length;
+    return distinctCount >= 3;
+  };
+
+  const isValidProjectedRing = (ring) => {
+    if (!Array.isArray(ring) || ring.length < 3) return false;
+    const first = ring[0];
+    const last = ring[ring.length - 1];
+    const isClosed = first.x === last.x && first.y === last.y;
+    const distinctCount = isClosed ? ring.length - 1 : ring.length;
+    return distinctCount >= 3;
+  };
+
   // Helper to extract raw coordinates
   const extractCoords = (geom) => {
     const coords = [];
+    if (!geom || !Array.isArray(geom.coordinates)) return coords;
     if (geom.type === 'Point') {
-      coords.push(geom.coordinates);
+      if (
+        geom.coordinates.length >= 2 &&
+        Number.isFinite(geom.coordinates[0]) &&
+        Number.isFinite(geom.coordinates[1])
+      ) {
+        coords.push(geom.coordinates);
+      }
     } else if (geom.type === 'LineString' || geom.type === 'MultiPoint') {
-      coords.push(...geom.coordinates);
-    } else if (geom.type === 'Polygon' || geom.type === 'MultiLineString') {
-      for (const ring of geom.coordinates) {
-        coords.push(...ring);
+      coords.push(...filterValidCoords(geom.coordinates));
+    } else if (geom.type === 'MultiLineString') {
+      for (const line of geom.coordinates) {
+        coords.push(...filterValidCoords(line));
+      }
+    } else if (geom.type === 'Polygon') {
+      const outerRing = geom.coordinates[0];
+      if (hasValidRawPolygonRing(outerRing)) {
+        coords.push(...filterValidCoords(outerRing));
       }
     } else if (geom.type === 'MultiPolygon') {
       for (const poly of geom.coordinates) {
-        for (const ring of poly) {
-          coords.push(...ring);
+        if (!Array.isArray(poly) || poly.length === 0) continue;
+        const outerRing = poly[0];
+        if (hasValidRawPolygonRing(outerRing)) {
+          coords.push(...filterValidCoords(outerRing));
         }
       }
     }
     return coords;
   };
 
-  let allCoords = [];
+  const allCoords = [];
+  const lotCoords = [];
   for (const feat of rawFeatures) {
-    if (feat.geometry) {
-      allCoords.push(...extractCoords(feat.geometry));
+    if (feat?.geometry) {
+      const featCoords = extractCoords(feat.geometry);
+      allCoords.push(...featCoords);
+      const isPolyGeom = feat.geometry.type === 'Polygon' || feat.geometry.type === 'MultiPolygon';
+      const rawKind =
+        feat.properties?.layer || feat.properties?.type || (isPolyGeom ? 'lot' : 'easement');
+      if (isPolyGeom && rawKind === 'lot') {
+        lotCoords.push(...featCoords);
+      }
     }
   }
 
   if (!allCoords.length) {
-    return { crs, features: [], segments: [], layers: [] };
+    return { crs, sourceCRS, origin: explicitOrigin, features: [], segments: [], layers: [] };
   }
 
-  const sourceCRS = crs;
+  const crsDef = getEPSGDefinition(crs) || (crs.startsWith('+') || crs.includes('[') ? crs : '');
+  const isPlanCRS = crs === 'PLAN';
+  const isUnrecognizedTargetEPSG = crs.startsWith('EPSG:') && !isRegisteredEPSG(crs);
+  const isUnrecognizedSourceEPSG = sourceCRS.startsWith('EPSG:') && !isRegisteredEPSG(sourceCRS);
+  const looksGeographic = allCoords.every((c) => Math.abs(c[0]) <= 180 && Math.abs(c[1]) <= 90);
+  const isGeographicCRS =
+    !isPlanCRS &&
+    (crs === 'EPSG:4326' ||
+      /\+proj=longlat\b/i.test(crsDef) ||
+      /^GEOGCS\[/i.test(crsDef) ||
+      (isUnrecognizedTargetEPSG && looksGeographic));
+  const isWebMercatorCRS =
+    !isPlanCRS && !isGeographicCRS && (crs === 'EPSG:3857' || /\+proj=merc\b/i.test(crsDef));
 
-  // Convert raw coords to WGS84 via reproject, then to planar metric/projected values
-  const projectPoint = (c) => {
-    const wgs84 = reproject(c, sourceCRS, 'EPSG:4326');
-    const lon = wgs84[0];
-    const lat = wgs84[1];
-
-    if (isNaN(lon) || isNaN(lat)) {
-      return { px: 0, py: 0 };
+  const toWGS84 = (c) => {
+    if (sourceCRS === 'EPSG:4326' || (isUnrecognizedSourceEPSG && looksGeographic)) {
+      return [c[0], c[1]];
     }
-
     if (sourceCRS === 'EPSG:3857') {
-      return { px: lon, py: lat };
+      return mercatorToLonLat(c[0], c[1]);
+    }
+    const wgs = reproject(c, sourceCRS, 'EPSG:4326');
+    return Array.isArray(wgs) && Number.isFinite(wgs[0]) && Number.isFinite(wgs[1])
+      ? [wgs[0], wgs[1]]
+      : [c[0], c[1]];
+  };
+
+  const toTargetCoord = (c) => {
+    if (sourceCRS === crs) return [c[0], c[1]];
+    if (sourceCRS === 'EPSG:4326' && crs === 'EPSG:3857') {
+      return lonLatToMercator(c[0], c[1]);
+    }
+    if (sourceCRS === 'EPSG:3857' && crs === 'EPSG:4326') {
+      return mercatorToLonLat(c[0], c[1]);
+    }
+    const proj = reproject(c, sourceCRS, crs);
+    return Array.isArray(proj) && Number.isFinite(proj[0]) && Number.isFinite(proj[1])
+      ? [proj[0], proj[1]]
+      : [c[0], c[1]];
+  };
+
+  const anchorRawCoords = lotCoords.length > 0 ? lotCoords : allCoords;
+  let resolvedOrigin = explicitOrigin;
+  let projectToTrueInches;
+
+  if (isPlanCRS) {
+    resolvedOrigin = explicitOrigin || { ...DEFAULT_SITE_ORIGIN };
+    projectToTrueInches = (c) => {
+      const tc = toTargetCoord(c);
+      return {
+        ix: Number.isFinite(tc[0]) ? tc[0] : 0,
+        iy: Number.isFinite(tc[1]) ? tc[1] : 0,
+      };
+    };
+  } else if (isGeographicCRS || isWebMercatorCRS) {
+    if (!resolvedOrigin) {
+      let minLon = Infinity,
+        minLat = Infinity,
+        maxLon = -Infinity,
+        maxLat = -Infinity;
+      for (const rawPt of anchorRawCoords) {
+        const [lon, lat] = toWGS84(rawPt);
+        if (!Number.isFinite(lon) || !Number.isFinite(lat)) continue;
+        if (lon < minLon) minLon = lon;
+        if (lat < minLat) minLat = lat;
+        if (lon > maxLon) maxLon = lon;
+        if (lat > maxLat) maxLat = lat;
+      }
+      resolvedOrigin =
+        Number.isFinite(minLon) && Number.isFinite(minLat)
+          ? { longitude: (minLon + maxLon) / 2, latitude: (minLat + maxLat) / 2 }
+          : { ...DEFAULT_SITE_ORIGIN };
+    }
+    const [mx0, my0] = lonLatToMercator(resolvedOrigin.longitude, resolvedOrigin.latitude);
+    const clampedLat0 = Math.max(-89.999999, Math.min(89.999999, resolvedOrigin.latitude));
+    const tangentScale = Math.cos(clampedLat0 * DEG_TO_RAD) * METERS_TO_INCHES;
+
+    projectToTrueInches = (c) => {
+      let mx, my;
+      if (isWebMercatorCRS) {
+        const mc = toTargetCoord(c);
+        mx = mc[0];
+        my = mc[1];
+      } else {
+        const wgs = toWGS84(c);
+        [mx, my] = lonLatToMercator(wgs[0], wgs[1]);
+      }
+      if (!Number.isFinite(mx) || !Number.isFinite(my)) return { ix: 0, iy: 0 };
+      return {
+        ix: (mx - mx0) * tangentScale,
+        iy: (my0 - my) * tangentScale,
+      };
+    };
+  } else {
+    const unitToInches = getCRSLinearUnitToInches(crsDef || crs, options.units);
+    let px0 = 0;
+    let py0 = 0;
+
+    if (resolvedOrigin) {
+      const projOrig = isUnrecognizedTargetEPSG
+        ? [resolvedOrigin.longitude, resolvedOrigin.latitude]
+        : reproject([resolvedOrigin.longitude, resolvedOrigin.latitude], 'EPSG:4326', crs);
+      if (Array.isArray(projOrig) && Number.isFinite(projOrig[0]) && Number.isFinite(projOrig[1])) {
+        px0 = projOrig[0];
+        py0 = projOrig[1];
+      }
+    } else {
+      let minTx = Infinity,
+        minTy = Infinity,
+        maxTx = -Infinity,
+        maxTy = -Infinity;
+      for (const rawPt of anchorRawCoords) {
+        const tc = toTargetCoord(rawPt);
+        if (!Number.isFinite(tc[0]) || !Number.isFinite(tc[1])) continue;
+        if (tc[0] < minTx) minTx = tc[0];
+        if (tc[1] < minTy) minTy = tc[1];
+        if (tc[0] > maxTx) maxTx = tc[0];
+        if (tc[1] > maxTy) maxTy = tc[1];
+      }
+      if (Number.isFinite(minTx) && Number.isFinite(minTy)) {
+        px0 = (minTx + maxTx) / 2;
+        py0 = (minTy + maxTy) / 2;
+      }
+      if (!isUnrecognizedTargetEPSG) {
+        const wgsOrig = reproject([px0, py0], crs, 'EPSG:4326');
+        resolvedOrigin =
+          Array.isArray(wgsOrig) && Number.isFinite(wgsOrig[0]) && Number.isFinite(wgsOrig[1])
+            ? { longitude: wgsOrig[0], latitude: wgsOrig[1] }
+            : { ...DEFAULT_SITE_ORIGIN };
+      } else {
+        resolvedOrigin = { ...DEFAULT_SITE_ORIGIN };
+      }
     }
 
-    const clampedLat = Math.max(-89.9, Math.min(89.9, lat));
-    const rad = (clampedLat * Math.PI) / 180;
-    const px = lon * 111319.49;
-    const py = Math.log(Math.tan(Math.PI / 4 + rad / 2)) * 6378137;
+    projectToTrueInches = (c) => {
+      const tc = toTargetCoord(c);
+      if (!Number.isFinite(tc[0]) || !Number.isFinite(tc[1])) return { ix: 0, iy: 0 };
+      return {
+        ix: (tc[0] - px0) * unitToInches,
+        iy: (py0 - tc[1]) * unitToInches,
+      };
+    };
+  }
 
+  const effectiveBounds =
+    targetBounds ||
+    options.targetBounds ||
+    (options.fitToBounds
+      ? typeof options.fitToBounds === 'object'
+        ? options.fitToBounds
+        : { x: 100, y: 100, w: 1000, h: 800 }
+      : null);
+
+  let transformCoord;
+  if (effectiveBounds) {
+    const planarCoords = allCoords.map(projectToTrueInches);
+    let minIx = Infinity,
+      minIy = Infinity,
+      maxIx = -Infinity,
+      maxIy = -Infinity;
+    for (const p of planarCoords) {
+      if (p.ix < minIx) minIx = p.ix;
+      if (p.iy < minIy) minIy = p.iy;
+      if (p.ix > maxIx) maxIx = p.ix;
+      if (p.iy > maxIy) maxIy = p.iy;
+    }
+
+    const rangeX = maxIx - minIx || 1;
+    const rangeY = maxIy - minIy || 1;
+
+    // Scale to fit target bounds while maintaining aspect ratio
+    const scale = Math.min(effectiveBounds.w / rangeX, effectiveBounds.h / rangeY);
+    const offsetX = effectiveBounds.x + (effectiveBounds.w - rangeX * scale) / 2;
+    const offsetY = effectiveBounds.y + (effectiveBounds.h - rangeY * scale) / 2;
+
+    transformCoord = (c) => {
+      const p = projectToTrueInches(c);
+      const x = offsetX + (p.ix - minIx) * scale;
+      const y = offsetY + (p.iy - minIy) * scale;
+      return { x: Math.round(x * 100) / 100, y: Math.round(y * 100) / 100 };
+    };
+  } else {
+    transformCoord = (c) => {
+      const p = projectToTrueInches(c);
+      return { x: Math.round(p.ix * 100) / 100, y: Math.round(p.iy * 100) / 100 };
+    };
+  }
+
+  const toTargetCRSCoord = (c) => {
+    if (sourceCRS === crs) return [...c];
+    const conv = reproject(c, sourceCRS, crs);
+    return Array.isArray(conv) ? conv : [...c];
+  };
+
+  const ensureClosedRawRing = (coords) => {
+    if (coords.length < 3) return coords;
+    const first = coords[0];
+    const last = coords[coords.length - 1];
+    if (first[0] === last[0] && first[1] === last[1]) return coords;
+    return [...coords, [...first]];
+  };
+
+  const buildPolygonComponent = (rawPolyRings) => {
+    if (!Array.isArray(rawPolyRings) || !hasValidRawPolygonRing(rawPolyRings[0])) return null;
+    const targetRings = [];
+    const projectedRings = [];
+    for (let rIdx = 0; rIdx < rawPolyRings.length; rIdx++) {
+      const validRaw = filterValidCoords(rawPolyRings[rIdx]);
+      if (rIdx === 0 && validRaw.length < 3) return null;
+      if (validRaw.length < 3) continue;
+      const targetCoords = validRaw.map(toTargetCRSCoord);
+      const projPts = validRaw.map((c, idx) => transformCoord(c, targetCoords[idx]));
+      targetRings.push(ensureClosedRawRing(targetCoords));
+      projectedRings.push(projPts);
+    }
+    if (!projectedRings.length || !isValidProjectedRing(projectedRings[0])) return null;
     return {
-      px: isNaN(px) ? lon : px,
-      py: isNaN(py) ? lat : py,
+      ring: projectedRings[0],
+      geometry: {
+        type: 'Polygon',
+        coordinates: targetRings,
+      },
+      isClosed: true,
     };
   };
 
-  const planarCoords = allCoords.map(projectPoint);
-  let minPx = Infinity,
-    minPy = Infinity,
-    maxPx = -Infinity,
-    maxPy = -Infinity;
-  for (const p of planarCoords) {
-    if (p.px < minPx) minPx = p.px;
-    if (p.py < minPy) minPy = p.py;
-    if (p.px > maxPx) maxPx = p.px;
-    if (p.py > maxPy) maxPy = p.py;
-  }
-
-  const rangeX = maxPx - minPx || 1;
-  const rangeY = maxPy - minPy || 1;
-
-  // Scale to fit target bounds while maintaining aspect ratio
-  const scale = Math.min(bounds.w / rangeX, bounds.h / rangeY);
-  const offsetX = bounds.x + (bounds.w - rangeX * scale) / 2;
-  const offsetY = bounds.y + (bounds.h - rangeY * scale) / 2;
-
-  const transformCoord = (c) => {
-    const p = projectPoint(c);
-    const x = offsetX + (p.px - minPx) * scale;
-    // Invert Y axis for screen space
-    const y = offsetY + (maxPy - p.py) * scale;
-    return { x: Math.round(x * 100) / 100, y: Math.round(y * 100) / 100 };
+  const buildLineComponent = (rawLineCoords) => {
+    const validRaw = filterValidCoords(rawLineCoords);
+    if (validRaw.length < 2) return null;
+    const targetCoords = validRaw.map(toTargetCRSCoord);
+    const projPts = validRaw.map((c, idx) => transformCoord(c, targetCoords[idx]));
+    if (projPts.length < 2) return null;
+    const first = projPts[0];
+    const last = projPts[projPts.length - 1];
+    const isClosed = projPts.length >= 4 && first.x === last.x && first.y === last.y;
+    return {
+      ring: projPts,
+      geometry: {
+        type: 'LineString',
+        coordinates: targetCoords,
+      },
+      isClosed,
+    };
   };
 
-  const transformRings = (rings) => rings.map((ring) => ring.map(transformCoord));
+  const existingSetbackMap = new Map();
+  if (Array.isArray(options.existingSegments)) {
+    for (const seg of options.existingSegments) {
+      if (!seg) continue;
+      if (seg.ringId !== undefined && seg.edgeIndex !== undefined) {
+        existingSetbackMap.set(`${seg.ringId}:${seg.edgeIndex}`, seg);
+      }
+      if (seg.id) {
+        existingSetbackMap.set(`id:${seg.id}`, seg);
+      }
+    }
+  }
 
   const transformedFeatures = [];
   const segments = [];
   const layers = [];
   let nextSegId = 1;
+  let nextFeatId = 1;
 
   for (const feat of rawFeatures) {
-    const geom = feat.geometry;
-    if (!geom) continue;
+    const geom = feat?.geometry;
+    if (!geom || !Array.isArray(geom.coordinates)) continue;
 
+    const baseId = feat.id || `feat-${nextFeatId++}`;
+    const parentId = feat.parentId || baseId;
+    const sourceGeometryType = feat.sourceGeometryType || geom.type;
+    const isLineGeom = geom.type === 'LineString' || geom.type === 'MultiLineString';
     const layerKind =
-      feat.properties?.layer ||
-      feat.properties?.type ||
-      (geom.type.includes('Polygon') ? 'lot' : 'easement');
-    let points = [];
+      feat.layerKind ||
+      (isLineGeom
+        ? feat.properties?.layer === 'lot'
+          ? 'lot'
+          : 'easement'
+        : feat.properties?.layer ||
+          feat.properties?.type ||
+          (geom.type.includes('Polygon') ? 'lot' : 'easement'));
+    const components = [];
 
     if (geom.type === 'Polygon') {
-      const rings = transformRings(geom.coordinates);
-      points = rings[0] || [];
+      const comp = buildPolygonComponent(geom.coordinates);
+      if (comp) components.push(comp);
     } else if (geom.type === 'MultiPolygon') {
       for (const polyCoords of geom.coordinates) {
-        const rings = transformRings(polyCoords);
-        if (rings[0]) points.push(...rings[0]);
+        if (!Array.isArray(polyCoords) || polyCoords.length === 0) continue;
+        const comp = buildPolygonComponent(polyCoords);
+        if (comp) components.push(comp);
       }
     } else if (geom.type === 'LineString') {
-      points = geom.coordinates.map(transformCoord);
+      const comp = buildLineComponent(geom.coordinates);
+      if (comp) components.push(comp);
+    } else if (geom.type === 'MultiLineString') {
+      for (const lineCoords of geom.coordinates) {
+        if (!Array.isArray(lineCoords) || lineCoords.length === 0) continue;
+        const comp = buildLineComponent(lineCoords);
+        if (comp) components.push(comp);
+      }
     }
 
-    if (points.length > 0) {
+    const isDecomposedMulti = geom.type === 'MultiPolygon' || geom.type === 'MultiLineString';
+
+    for (let idx = 0; idx < components.length; idx++) {
+      const { ring, geometry, isClosed } = components[idx];
+      const componentId = isDecomposedMulti ? `${baseId}-${idx}` : baseId;
+      const componentIndex = isDecomposedMulti ? idx : (feat.componentIndex ?? idx);
+
       transformedFeatures.push({
-        id: feat.id || `feat-${transformedFeatures.length + 1}`,
-        properties: feat.properties || {},
+        type: 'Feature',
+        id: componentId,
+        parentId,
+        componentIndex,
+        sourceGeometryType,
+        properties: feat.properties ? { ...feat.properties } : {},
+        geometry,
         layerKind,
-        points,
+        isLineGeom,
+        points: ring,
       });
 
-      if (layerKind === 'lot' && points.length >= 3) {
-        // Extract segments for variable setback computation
-        const n = points.length;
-        const isClosed = points[0].x === points[n - 1].x && points[0].y === points[n - 1].y;
-        const segCount = isClosed ? n - 1 : n;
+      if (layerKind === 'lot' && geometry.type === 'Polygon' && isValidProjectedRing(ring)) {
+        // Extract segments independently for each closed component ring
+        const n = ring.length;
+        const ringClosed = ring[0].x === ring[n - 1].x && ring[0].y === ring[n - 1].y;
+        const segCount = ringClosed ? n - 1 : n;
+        const ringSegments = [];
 
         for (let i = 0; i < segCount; i++) {
-          const p1 = points[i];
-          const p2 = points[(i + 1) % n];
-          const defaultSetback = feat.properties?.setback ?? options.defaultSetback ?? 36;
-          segments.push({
-            id: `seg-${nextSegId++}`,
-            p1,
-            p2,
-            setback: defaultSetback,
-            label: feat.properties?.name || `Lot Edge ${i + 1}`,
-          });
+          const p1 = ring[i];
+          const p2 = ring[(i + 1) % segCount];
+          if (p1.x === p2.x && p1.y === p2.y) continue;
+          ringSegments.push({ p1, p2, edgeIndex: i });
         }
+
+        if (ringSegments.length >= 3) {
+          const defaultSetback = feat.properties?.setback ?? options.defaultSetback ?? 36;
+          for (const { p1, p2, edgeIndex } of ringSegments) {
+            const segId = `seg-${nextSegId++}`;
+            const prevSeg =
+              existingSetbackMap.get(`${componentId}:${edgeIndex}`) ||
+              existingSetbackMap.get(`id:${segId}`);
+            segments.push({
+              id: segId,
+              ringId: componentId,
+              edgeIndex,
+              p1,
+              p2,
+              pts: [p1, p2],
+              setback: prevSeg?.setback ?? defaultSetback,
+              label: prevSeg?.label || feat.properties?.name || `Lot Edge ${edgeIndex + 1}`,
+            });
+          }
+        }
+      } else {
+        // Track closed state for non-lot features on transformed entry
+        transformedFeatures[transformedFeatures.length - 1].closed = isClosed;
       }
     }
   }
 
   // Compute initial variable setback buffers if lot segments exist
-  let setbackBufferLayer = null;
+  let setbackBufferResult = null;
   if (segments.length >= 3) {
-    setbackBufferLayer = computeVariableBuffers(segments);
+    setbackBufferResult = computeVariableBuffers(segments);
   }
 
-  // Register layers for compliance overlay
+  // Register layers for compliance overlay (one independent layer per component ring/line)
   for (const feat of transformedFeatures) {
-    const type = feat.layerKind === 'easement' ? 'gisEasement' : 'gisLotLine';
+    const type = feat.isLineGeom || feat.layerKind === 'easement' ? 'gisEasement' : 'gisLotLine';
+    const isClosed =
+      feat.geometry?.type === 'Polygon' ? true : feat.closed !== undefined ? feat.closed : false;
     layers.push({
       id: feat.id,
+      parentId: feat.parentId,
+      componentIndex: feat.componentIndex,
       type,
+      closed: isClosed,
       name: feat.properties.name || (type === 'gisLotLine' ? 'Lot Boundary' : 'Easement'),
       points: feat.points,
       bounds: getBounds(feat.points),
     });
   }
 
-  if (setbackBufferLayer) {
-    layers.push(setbackBufferLayer);
+  if (setbackBufferResult && setbackBufferResult.rings.length > 0) {
+    layers.push(...setbackBufferResult.rings);
   }
 
   return {
     crs,
+    sourceCRS,
+    origin: resolvedOrigin,
     features: transformedFeatures,
     segments,
     layers,
@@ -487,26 +846,74 @@ export function projectGeoJSON(geojson, targetBounds = null, options = {}) {
 }
 
 /**
- * Computes variable setback buffers based on edge-specific segment setback distances.
+ * Groups lot line segments into closed component ring loops.
  */
-export function computeVariableBuffers(segments) {
-  if (!segments || segments.length < 3) {
-    return {
-      id: 'setback-buffer',
-      type: 'gisSetbackBuffer',
-      name: 'Setback Buffer',
-      points: [],
-      innerPoints: [],
-      bounds: { minX: 0, minY: 0, maxX: 0, maxY: 0 },
-    };
+function groupSegmentsByRingLoop(segments) {
+  if (!Array.isArray(segments) || segments.length === 0) return [];
+
+  const hasExplicitRingIds = segments.some((s) => s && s.ringId !== undefined && s.ringId !== null);
+  if (hasExplicitRingIds) {
+    const byRing = new Map();
+    const ungrouped = [];
+    for (const seg of segments) {
+      if (!seg || !seg.p1 || !seg.p2) continue;
+      if (seg.ringId !== undefined && seg.ringId !== null) {
+        if (!byRing.has(seg.ringId)) byRing.set(seg.ringId, []);
+        byRing.get(seg.ringId).push(seg);
+      } else {
+        ungrouped.push(seg);
+      }
+    }
+    const groups = Array.from(byRing.entries()).map(([ringId, ringSegs]) => ({
+      ringId,
+      segments: ringSegs,
+    }));
+    if (ungrouped.length > 0) {
+      groups.push(...groupSegmentsByRingLoop(ungrouped));
+    }
+    return groups;
   }
 
-  // Construct outer polygon from segments
-  const outerPoints = segments.map((s) => s.p1);
-  const isCCW = polygonArea(outerPoints) > 0;
+  const ptsEqual = (a, b, eps = 1e-4) => Math.abs(a.x - b.x) <= eps && Math.abs(a.y - b.y) <= eps;
 
-  // Compute offset lines for each segment
-  const offsetLines = segments.map((s) => {
+  const loops = [];
+  let current = [];
+
+  for (const seg of segments) {
+    if (!seg || !seg.p1 || !seg.p2) continue;
+    if (current.length === 0) {
+      current.push(seg);
+      continue;
+    }
+
+    const prev = current[current.length - 1];
+    if (ptsEqual(prev.p2, seg.p1)) {
+      current.push(seg);
+      if (current.length >= 3 && ptsEqual(seg.p2, current[0].p1)) {
+        loops.push({ ringId: null, segments: current });
+        current = [];
+      }
+    } else {
+      loops.push({ ringId: null, segments: current });
+      current = [seg];
+    }
+  }
+
+  if (current.length > 0) {
+    loops.push({ ringId: null, segments: current });
+  }
+
+  return loops;
+}
+
+/**
+ * Computes inner buildable setback polygon for a single closed ring loop of segments.
+ */
+function computeSingleRingBuffer(ringSegments, layerId, ringId = null) {
+  const outerPoints = ringSegments.map((s) => s.p1);
+  const isCCW = polygonArea(outerPoints, true) > 0;
+
+  const offsetLines = ringSegments.map((s) => {
     const p1 = s.p1;
     const p2 = s.p2;
     const setback = s.setback ?? 36;
@@ -515,7 +922,7 @@ export function computeVariableBuffers(segments) {
     const dy = p2.y - p1.y;
     const len = Math.hypot(dx, dy) || 1;
 
-    // Normal vector pointing inward
+    // Normal vector pointing inward:
     // For CCW polygon, inward normal is (-dy/len, dx/len)
     // For CW polygon, inward normal is (dy/len, -dx/len)
     const nx = isCCW ? -dy / len : dy / len;
@@ -527,7 +934,6 @@ export function computeVariableBuffers(segments) {
     return { offP1, offP2, segment: s };
   });
 
-  // Calculate inner vertices by intersecting adjacent offset lines
   const innerPoints = [];
   const n = offsetLines.length;
   for (let i = 0; i < n; i++) {
@@ -538,17 +944,77 @@ export function computeVariableBuffers(segments) {
     if (inter) {
       innerPoints.push({ x: Math.round(inter.x * 100) / 100, y: Math.round(inter.y * 100) / 100 });
     } else {
-      innerPoints.push(curr.offP1);
+      innerPoints.push({
+        x: Math.round(curr.offP1.x * 100) / 100,
+        y: Math.round(curr.offP1.y * 100) / 100,
+      });
     }
   }
 
-  return {
-    id: 'setback-buffer',
+  const layer = {
+    id: layerId,
     type: 'gisSetbackBuffer',
     name: 'Setback Buffer',
     points: outerPoints,
     innerPoints,
     bounds: getBounds([...outerPoints, ...innerPoints]),
+  };
+  if (ringId !== null && ringId !== undefined) {
+    layer.ringId = ringId;
+  }
+  return layer;
+}
+
+/**
+ * Computes variable setback buffers based on edge-specific segment setback distances,
+ * grouping segments by closed ring loop so MultiPolygon lots produce clean per-ring buffers.
+ */
+export function computeVariableBuffers(segments) {
+  const emptyResult = {
+    id: 'setback-buffer',
+    type: 'gisSetbackBuffer',
+    name: 'Setback Buffer',
+    points: [],
+    innerPoints: [],
+    rings: [],
+    bounds: { minX: 0, minY: 0, maxX: 0, maxY: 0 },
+  };
+
+  if (!segments || segments.length < 3) {
+    return emptyResult;
+  }
+
+  const validLoops = groupSegmentsByRingLoop(segments).filter(
+    (loop) => loop.segments && loop.segments.length >= 3
+  );
+  if (validLoops.length === 0) {
+    return emptyResult;
+  }
+
+  const ringBuffers = validLoops.map((loop, idx) => {
+    const layerId = validLoops.length === 1 ? 'setback-buffer' : `setback-buffer-${idx}`;
+    return computeSingleRingBuffer(loop.segments, layerId, loop.ringId);
+  });
+
+  if (ringBuffers.length === 1) {
+    return {
+      ...ringBuffers[0],
+      id: 'setback-buffer',
+      rings: ringBuffers,
+    };
+  }
+
+  const allOuterPoints = ringBuffers.flatMap((r) => r.points);
+  const allInnerPoints = ringBuffers.flatMap((r) => r.innerPoints);
+
+  return {
+    id: 'setback-buffer',
+    type: 'gisSetbackBuffer',
+    name: 'Setback Buffer',
+    points: allOuterPoints,
+    innerPoints: allInnerPoints,
+    rings: ringBuffers,
+    bounds: getBounds([...allOuterPoints, ...allInnerPoints]),
   };
 }
 
@@ -565,9 +1031,56 @@ export function buildSpatialIndex(siteOrFeatures) {
     layers = siteOrFeatures;
   }
 
+  const lotGroups = new Map();
+  const setbackByRingId = new Map();
+
   for (const layer of layers) {
     const bounds = layer.bounds || getBounds(layer.points || layer.innerPoints || []);
     tree.insert(layer, bounds);
+
+    if (layer && layer.type === 'gisLotLine' && layer.parentId) {
+      if (!lotGroups.has(layer.parentId)) lotGroups.set(layer.parentId, []);
+      lotGroups.get(layer.parentId).push({ layer, bounds });
+    } else if (layer && layer.type === 'gisSetbackBuffer' && layer.ringId) {
+      setbackByRingId.set(layer.ringId, { layer, bounds });
+    }
+  }
+
+  for (const [parentId, entries] of lotGroups.entries()) {
+    if (entries.length > 1) {
+      const unionLotBounds = {
+        minX: Math.min(...entries.map((e) => e.bounds.minX)),
+        minY: Math.min(...entries.map((e) => e.bounds.minY)),
+        maxX: Math.max(...entries.map((e) => e.bounds.maxX)),
+        maxY: Math.max(...entries.map((e) => e.bounds.maxY)),
+      };
+      tree.insert(
+        {
+          id: parentId,
+          type: 'gisLotLine',
+          rings: entries.map((e) => e.layer),
+        },
+        unionLotBounds
+      );
+
+      const setbackEntries = entries.map((e) => setbackByRingId.get(e.layer.id)).filter(Boolean);
+      if (setbackEntries.length > 0) {
+        const unionSetbackBounds = {
+          minX: Math.min(...setbackEntries.map((e) => e.bounds.minX)),
+          minY: Math.min(...setbackEntries.map((e) => e.bounds.minY)),
+          maxX: Math.max(...setbackEntries.map((e) => e.bounds.maxX)),
+          maxY: Math.max(...setbackEntries.map((e) => e.bounds.maxY)),
+        };
+        tree.insert(
+          {
+            id: `${parentId}-setback-buffer`,
+            type: 'gisSetbackBuffer',
+            rings: setbackEntries.map((e) => e.layer),
+          },
+          unionSetbackBounds
+        );
+      }
+    }
   }
 
   return tree;
@@ -897,18 +1410,123 @@ export class SpatialBVH3D {
  */
 export class GISBridge {
   constructor(siteState = null) {
-    this.site = siteState || { crs: 'EPSG:4326', features: [], segments: [], layers: [] };
+    this.site = siteState || {
+      crs: 'EPSG:4326',
+      sourceCRS: 'EPSG:4326',
+      origin: null,
+      rawGeoJSON: null,
+      features: [],
+      segments: [],
+      layers: [],
+    };
     this.rebuildIndex();
   }
 
   importGeoJSON(geojson, options = {}) {
-    const projected = projectGeoJSON(geojson, options.targetBounds, options);
+    const prevSegments =
+      options.preserveSetbacks && Array.isArray(this.site.segments)
+        ? this.site.segments.map((s) => ({ ...s }))
+        : null;
+    const rawClone =
+      geojson && typeof geojson === 'object' ? JSON.parse(JSON.stringify(geojson)) : null;
+    const mergedOptions = {
+      ...options,
+      existingSegments:
+        options.preserveSetbacks && Array.isArray(this.site?.segments)
+          ? this.site.segments
+          : options.existingSegments,
+    };
+    const projected = projectGeoJSON(geojson, options.targetBounds, mergedOptions);
     this.site.crs = projected.crs;
+    this.site.sourceCRS = projected.sourceCRS;
+    this.site.origin = projected.origin;
+    this.site.rawGeoJSON = rawClone;
     this.site.features = projected.features;
     this.site.segments = projected.segments;
     this.site.layers = projected.layers;
+
+    if (prevSegments && prevSegments.length > 0 && this.site.segments.length > 0) {
+      this._restoreSegmentSetbacks(prevSegments);
+    }
+
+    const attrText = options.attributionText ?? geojson?.attributionText ?? null;
+    const provider = options.provider ?? geojson?.provider ?? null;
+    const licenseUrl = options.licenseUrl ?? geojson?.licenseUrl ?? null;
+    const geoBounds = options.geoBounds ?? geojson?.geoBounds ?? null;
+    if (attrText !== null || this.site.attributionText === undefined) {
+      this.site.attributionText = attrText;
+    }
+    if (provider !== null || this.site.provider === undefined) {
+      this.site.provider = provider;
+    }
+    if (licenseUrl !== null || this.site.licenseUrl === undefined) {
+      this.site.licenseUrl = licenseUrl;
+    }
+    if (geoBounds !== null) {
+      this.site.geoBounds = geoBounds;
+    }
+
     this.rebuildIndex();
     return this.site;
+  }
+
+  reprojectSite(targetCRS, options = {}) {
+    if (!this.site.rawGeoJSON) {
+      if (targetCRS) {
+        this.site.crs = resolveCRSCode(targetCRS) || targetCRS;
+      }
+      return this.site;
+    }
+    return this.importGeoJSON(this.site.rawGeoJSON, {
+      ...options,
+      crs: targetCRS,
+      sourceCRS: options.sourceCRS || this.site.sourceCRS,
+      origin: options.origin || this.site.origin,
+      preserveSetbacks: options.preserveSetbacks !== false,
+    });
+  }
+
+  _restoreSegmentSetbacks(prevSegments) {
+    const prevById = new Map();
+    const prevByRingOrder = new Map();
+    const ringCounts = new Map();
+
+    for (const prev of prevSegments) {
+      if (!prev) continue;
+      if (prev.id) prevById.set(prev.id, prev);
+      const rKey = prev.ringId ?? '__default__';
+      const idx = ringCounts.get(rKey) || 0;
+      ringCounts.set(rKey, idx + 1);
+      prevByRingOrder.set(`${rKey}:${idx}`, prev);
+    }
+
+    const nextRingCounts = new Map();
+    let changed = false;
+    for (const seg of this.site.segments) {
+      const rKey = seg.ringId ?? '__default__';
+      const idx = nextRingCounts.get(rKey) || 0;
+      nextRingCounts.set(rKey, idx + 1);
+      const match = prevById.get(seg.id) || prevByRingOrder.get(`${rKey}:${idx}`);
+      if (match) {
+        if (typeof match.setback === 'number' && Number.isFinite(match.setback)) {
+          if (seg.setback !== match.setback) changed = true;
+          seg.setback = match.setback;
+        }
+        if (match.label) {
+          seg.label = match.label;
+        }
+      }
+    }
+
+    if (changed && this.site.segments.length >= 3) {
+      const setbackResult = computeVariableBuffers(this.site.segments);
+      this.site.layers = this.site.layers.filter((l) => l.type !== 'gisSetbackBuffer');
+      if (setbackResult.rings && setbackResult.rings.length > 0) {
+        this.site.layers.push(...setbackResult.rings);
+      } else {
+        this.site.layers.push(setbackResult);
+      }
+    }
   }
 
   setSegmentSetback(segmentId, setbackDistance) {
@@ -916,13 +1534,13 @@ export class GISBridge {
     if (seg) {
       seg.setback = Math.max(0, Number(setbackDistance) || 0);
 
-      // Recompute setback buffer layer
-      const setbackLayer = computeVariableBuffers(this.site.segments);
-      const existingIdx = this.site.layers.findIndex((l) => l.type === 'gisSetbackBuffer');
-      if (existingIdx >= 0) {
-        this.site.layers[existingIdx] = setbackLayer;
+      // Recompute setback buffer layer(s) per ring loop
+      const setbackResult = computeVariableBuffers(this.site.segments);
+      this.site.layers = this.site.layers.filter((l) => l.type !== 'gisSetbackBuffer');
+      if (setbackResult.rings && setbackResult.rings.length > 0) {
+        this.site.layers.push(...setbackResult.rings);
       } else {
-        this.site.layers.push(setbackLayer);
+        this.site.layers.push(setbackResult);
       }
 
       this.rebuildIndex();

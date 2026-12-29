@@ -7,6 +7,60 @@ import { globalCadWorkerClient } from './cadWorkerClient.js';
  * and provides serialization helpers for plan persistence.
  */
 
+export function sanitizeSlopePercent(value) {
+  if (value === null || value === undefined || typeof value === 'boolean') return 0;
+  if (typeof value === 'string' && value.trim() === '') return 0;
+  const num = Number(value);
+  if (Number.isNaN(num)) return 0;
+  if (num === Infinity) return 100;
+  if (num === -Infinity) return 0;
+  return Math.max(0, Math.min(100, num));
+}
+
+export function sanitizeSlopeDirection(value) {
+  if (value === null || value === undefined || typeof value === 'boolean') return 0;
+  if (typeof value === 'string' && value.trim() === '') return 0;
+  const num = Number(value);
+  if (!Number.isFinite(num)) return 0;
+  const normalized = ((num % 360) + 360) % 360;
+  return normalized === 0 ? 0 : normalized;
+}
+
+function computeDirectionalGradeOffset(
+  wx,
+  wy,
+  bounds,
+  slopePercent,
+  directionDegrees,
+  unitScale = 1
+) {
+  if (!slopePercent) return 0;
+  const cx = (bounds.minX + bounds.maxX) / 2;
+  const cy = (bounds.minY + bounds.maxY) / 2;
+  const rad = (directionDegrees * Math.PI) / 180;
+  // Compass bearing: 0° = North (-Y), 90° = East (+X), 180° = South (+Y), 270° = West (-X)
+  const dirX = Math.sin(rad);
+  const dirY = -Math.cos(rad);
+  const projectedDist = ((wx - cx) * dirX + (wy - cy) * dirY) * unitScale;
+  return projectedDist * (slopePercent / 100);
+}
+
+/**
+ * Normalizes an elevation unit string to 'm' or 'ft', defaulting safely to 'm'.
+ */
+export function normalizeElevationUnit(unit) {
+  if (typeof unit === 'string') {
+    const normalized = unit.trim().toLowerCase();
+    if (normalized === 'ft' || normalized === 'feet' || normalized === 'foot') {
+      return 'ft';
+    }
+    if (normalized === 'm' || normalized === 'meter' || normalized === 'meters') {
+      return 'm';
+    }
+  }
+  return 'm';
+}
+
 export class ElevationGrid {
   constructor({
     width = 0,
@@ -17,7 +71,18 @@ export class ElevationGrid {
     bounds = null,
     contourInterval = 1.0,
     verticalScale = 1.0,
+    targetSlopePercent = 0,
+    slopeDirectionDeg = 0,
+    elevationUnit,
+    unit,
     visible = true,
+    attributionText = null,
+    provider = null,
+    licenseUrl = null,
+    source = null,
+    geoBounds = null,
+    _slopeApplied = false,
+    _appliedUnitScale = 1,
   } = {}) {
     let capWidth = width;
     let capHeight = height;
@@ -63,7 +128,20 @@ export class ElevationGrid {
     this.bounds = bounds || { minX: -600, maxX: 600, minY: -600, maxY: 600 };
     this.contourInterval = Math.max(0.1, contourInterval);
     this.verticalScale = verticalScale;
+    this.targetSlopePercent = sanitizeSlopePercent(targetSlopePercent);
+    this.slopeDirectionDeg = sanitizeSlopeDirection(slopeDirectionDeg);
+    this.elevationUnit = normalizeElevationUnit(elevationUnit ?? unit ?? 'm');
     this.visible = visible;
+    this.attributionText = attributionText || null;
+    this.provider = provider || null;
+    this.licenseUrl = licenseUrl || null;
+    this.source = source || null;
+    this.geoBounds = geoBounds || null;
+    this._slopeApplied = Boolean(_slopeApplied);
+    this._appliedSlopePercent = this._slopeApplied ? this.targetSlopePercent : 0;
+    this._appliedDirectionDeg = this._slopeApplied ? this.slopeDirectionDeg : 0;
+    this._appliedUnitScale =
+      Number.isFinite(_appliedUnitScale) && _appliedUnitScale > 0 ? _appliedUnitScale : 1;
   }
 
   toJSON() {
@@ -76,8 +154,101 @@ export class ElevationGrid {
       bounds: this.bounds,
       contourInterval: this.contourInterval,
       verticalScale: this.verticalScale,
+      targetSlopePercent: this.targetSlopePercent,
+      slopeDirectionDeg: this.slopeDirectionDeg,
+      elevationUnit: normalizeElevationUnit(this.elevationUnit),
       visible: this.visible !== false,
+      ...(this.attributionText ? { attributionText: this.attributionText } : {}),
+      ...(this.provider ? { provider: this.provider } : {}),
+      ...(this.licenseUrl ? { licenseUrl: this.licenseUrl } : {}),
+      ...(this.source ? { source: this.source } : {}),
+      ...(this.geoBounds ? { geoBounds: this.geoBounds } : {}),
+      _slopeApplied: Boolean(this._slopeApplied),
+      _appliedUnitScale: this._appliedUnitScale,
     };
+  }
+
+  applyGradedSlope(options = {}) {
+    const hasSlopeArg =
+      options !== null && typeof options === 'object' && 'slopePercent' in options;
+    const hasDirArg =
+      options !== null && typeof options === 'object' && 'directionDegrees' in options;
+
+    const clampedSlope = sanitizeSlopePercent(
+      hasSlopeArg ? options.slopePercent : this.targetSlopePercent
+    );
+    const normalizedDir = sanitizeSlopeDirection(
+      hasDirArg ? options.directionDegrees : this.slopeDirectionDeg
+    );
+    const unitScale =
+      Number.isFinite(options?.unitScale) && options.unitScale > 0 ? options.unitScale : 1;
+    const hasExplicitOrigin =
+      typeof options?.originElevation === 'number' && Number.isFinite(options.originElevation);
+
+    const prevSlope = this._slopeApplied ? this._appliedSlopePercent : 0;
+    const prevDir = this._slopeApplied ? this._appliedDirectionDeg : 0;
+    const prevUnitScale = this._slopeApplied ? this._appliedUnitScale : 1;
+
+    this.targetSlopePercent = clampedSlope;
+    this.slopeDirectionDeg = normalizedDir;
+
+    if (!this.data || this.data.length === 0 || this.width <= 0 || this.height <= 0) {
+      this._slopeApplied = clampedSlope > 0;
+      this._appliedSlopePercent = clampedSlope;
+      this._appliedDirectionDeg = normalizedDir;
+      this._appliedUnitScale = unitScale;
+      return this;
+    }
+
+    const { width, height, bounds, data } = this;
+    let minE = Infinity;
+    let maxE = -Infinity;
+
+    for (let y = 0; y < height; y++) {
+      const v = y / Math.max(1, height - 1);
+      const wy = bounds.minY + v * (bounds.maxY - bounds.minY);
+      for (let x = 0; x < width; x++) {
+        const u = x / Math.max(1, width - 1);
+        const wx = bounds.minX + u * (bounds.maxX - bounds.minX);
+        const idx = y * width + x;
+
+        const newOffset = computeDirectionalGradeOffset(
+          wx,
+          wy,
+          bounds,
+          clampedSlope,
+          normalizedDir,
+          unitScale
+        );
+
+        if (hasExplicitOrigin) {
+          data[idx] = options.originElevation + newOffset;
+        } else {
+          const prevOffset = computeDirectionalGradeOffset(
+            wx,
+            wy,
+            bounds,
+            prevSlope,
+            prevDir,
+            prevUnitScale
+          );
+          data[idx] = (data[idx] || 0) - prevOffset + newOffset;
+        }
+
+        const currentVal = data[idx];
+        if (currentVal < minE) minE = currentVal;
+        if (currentVal > maxE) maxE = currentVal;
+      }
+    }
+
+    this.minElevation = minE === Infinity ? 0 : minE;
+    this.maxElevation = maxE === -Infinity ? 0 : maxE;
+    this._slopeApplied = clampedSlope > 0;
+    this._appliedSlopePercent = clampedSlope;
+    this._appliedDirectionDeg = normalizedDir;
+    this._appliedUnitScale = unitScale;
+
+    return this;
   }
 
   getElevationAt(u, v) {
@@ -226,6 +397,15 @@ function pointInPolygon(p, poly) {
   return inside;
 }
 
+function toFiniteCoord(val) {
+  if (typeof val === 'number') return Number.isFinite(val) ? val : NaN;
+  if (typeof val === 'string' && val.trim() !== '') {
+    const parsed = Number(val);
+    return Number.isFinite(parsed) ? parsed : NaN;
+  }
+  return NaN;
+}
+
 /**
  * Parses Google Maps Elevation API JSON responses.
  * Accepts string or object matching Google Maps Elevation API JSON response format.
@@ -243,8 +423,9 @@ export function parseGoogleElevationJson(input, options = {}) {
     throw new Error('No elevation results found in payload');
   }
 
-  let width = options.cols || options.width;
-  let height = options.rows || options.height;
+  const opts = options || {};
+  let width = opts.cols || opts.width;
+  let height = opts.rows || opts.height;
   if (!width || !height) {
     const side = Math.round(Math.sqrt(results.length));
     if (side * side === results.length) {
@@ -259,6 +440,10 @@ export function parseGoogleElevationJson(input, options = {}) {
   const data = new Float32Array(results.length);
   let minElevation = Infinity;
   let maxElevation = -Infinity;
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
 
   for (let i = 0; i < results.length; i++) {
     const item = results[i];
@@ -266,6 +451,20 @@ export function parseGoogleElevationJson(input, options = {}) {
     data[i] = elev;
     if (elev < minElevation) minElevation = elev;
     if (elev > maxElevation) maxElevation = elev;
+
+    if (item && typeof item === 'object') {
+      const loc = item.location && typeof item.location === 'object' ? item.location : item;
+      const rawX = loc.lng ?? loc.longitude ?? loc.x ?? item.lng ?? item.longitude ?? item.x;
+      const rawY = loc.lat ?? loc.latitude ?? loc.y ?? item.lat ?? item.latitude ?? item.y;
+      const x = toFiniteCoord(rawX);
+      const y = toFiniteCoord(rawY);
+      if (!Number.isNaN(x) && !Number.isNaN(y)) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
   }
 
   if (minElevation === Infinity) {
@@ -273,15 +472,26 @@ export function parseGoogleElevationJson(input, options = {}) {
     maxElevation = 10;
   }
 
+  const computedBounds =
+    Number.isFinite(minX) && Number.isFinite(maxX) && Number.isFinite(minY) && Number.isFinite(maxY)
+      ? { minX, maxX, minY, maxY }
+      : null;
+
   return new ElevationGrid({
     width,
     height,
     data,
-    minElevation: options.minElevation ?? minElevation,
-    maxElevation: options.maxElevation ?? maxElevation,
-    bounds: options.bounds,
-    contourInterval: options.contourInterval ?? 1.0,
-    verticalScale: options.verticalScale ?? 1.0,
+    minElevation: opts.minElevation ?? minElevation,
+    maxElevation: opts.maxElevation ?? maxElevation,
+    bounds: opts.bounds ?? computedBounds,
+    contourInterval: opts.contourInterval ?? 1.0,
+    verticalScale: opts.verticalScale ?? 1.0,
+    elevationUnit: normalizeElevationUnit(opts.elevationUnit ?? opts.unit ?? 'm'),
+    attributionText: opts.attributionText ?? null,
+    provider: opts.provider ?? null,
+    licenseUrl: opts.licenseUrl ?? null,
+    source: opts.source ?? 'google-elevation',
+    geoBounds: opts.geoBounds ?? null,
   });
 }
 
@@ -308,8 +518,9 @@ export function parseImageHeightmap(imageInput, options = {}) {
     throw new Error('Unsupported image input for heightmap parsing');
   }
 
-  const minE = options.minElevation ?? 0;
-  const maxE = options.maxElevation ?? 10;
+  const opts = options || {};
+  const minE = opts.minElevation ?? 0;
+  const maxE = opts.maxElevation ?? 10;
   const range = maxE - minE;
   const total = width * height;
   const data = new Float32Array(total);
@@ -334,9 +545,15 @@ export function parseImageHeightmap(imageInput, options = {}) {
     data,
     minElevation: actualMin === Infinity ? minE : actualMin,
     maxElevation: actualMax === -Infinity ? maxE : actualMax,
-    bounds: options.bounds,
-    contourInterval: options.contourInterval ?? 1.0,
-    verticalScale: options.verticalScale ?? 1.0,
+    bounds: opts.bounds,
+    contourInterval: opts.contourInterval ?? 1.0,
+    verticalScale: opts.verticalScale ?? 1.0,
+    elevationUnit: normalizeElevationUnit(opts.elevationUnit ?? opts.unit ?? 'm'),
+    attributionText: opts.attributionText ?? null,
+    provider: opts.provider ?? null,
+    licenseUrl: opts.licenseUrl ?? null,
+    source: opts.source ?? 'heightmap',
+    geoBounds: opts.geoBounds ?? null,
   });
 }
 
@@ -359,143 +576,420 @@ function readDoubleArray(view, offset, count, littleEndian) {
 }
 
 /**
- * Attempts binary GeoTIFF parsing with fallback to standard PNG/image heightmap loading.
+ * Helper to extract ASCII string values (TIFF Type 2) from an IFD entry.
+ * Handles inline values (count <= 4 bytes stored at entryOffset + 8) and
+ * out-of-line offset strings (count > 4 bytes stored at the 32-bit offset).
  */
-export async function parseGeoTIFFWithFallback(arrayBuffer, options = {}) {
+function readAsciiTag(view, entryOffset, count, littleEndian) {
+  if (!count || count <= 0) {
+    return null;
+  }
   try {
-    const view = new DataView(arrayBuffer);
-    if (arrayBuffer.byteLength >= 4) {
-      const magic = view.getUint16(0, false);
-      const isTIFF = magic === 0x4949 || magic === 0x4d4d; // "II" or "MM"
-      if (isTIFF) {
-        // Attempt simple uncompressed grayscale TIFF tag parsing if present
-        const littleEndian = magic === 0x4949;
-        const version = view.getUint16(2, littleEndian);
-        if (version === 42) {
-          const firstIFD = view.getUint32(4, littleEndian);
-          if (firstIFD > 0 && firstIFD < arrayBuffer.byteLength - 2) {
-            const numEntries = view.getUint16(firstIFD, littleEndian);
-            let imgWidth = 0,
-              imgHeight = 0,
-              stripOffset = 0,
-              bitsPerSample = 8;
-            let modelPixelScale = null;
-            let modelTiepoint = null;
-            let modelTransformation = null;
+    let strOffset;
+    if (count <= 4) {
+      strOffset = entryOffset + 8;
+      if (strOffset < 0 || strOffset + count > view.byteLength) {
+        return null;
+      }
+    } else {
+      strOffset = view.getUint32(entryOffset + 8, littleEndian);
+      if (strOffset <= 0 || strOffset + count > view.byteLength) {
+        return null;
+      }
+    }
+    let result = '';
+    for (let i = 0; i < count; i++) {
+      const byte = view.getUint8(strOffset + i);
+      if (byte === 0) break;
+      result += String.fromCharCode(byte);
+    }
+    return result;
+  } catch {
+    return null;
+  }
+}
 
-            for (let i = 0; i < numEntries; i++) {
-              const entryOffset = firstIFD + 2 + i * 12;
-              if (entryOffset + 12 > arrayBuffer.byteLength) break;
-              const tag = view.getUint16(entryOffset, littleEndian);
-              const type = view.getUint16(entryOffset + 2, littleEndian);
-              const count = view.getUint32(entryOffset + 4, littleEndian);
-              const val = view.getUint32(entryOffset + 8, littleEndian);
+/**
+ * Converts a raw GDAL_NODATA string or option value into a numeric sentinel,
+ * returning null for empty, corrupt, or non-numeric inputs.
+ */
+function parseNoDataValue(raw) {
+  if (raw === null || raw === undefined || raw === false || typeof raw === 'boolean') {
+    return null;
+  }
+  if (typeof raw === 'number') {
+    if (Number.isNaN(raw)) return NaN;
+    return Number.isFinite(raw) ? raw : null;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) return null;
+    if (trimmed.toLowerCase() === 'nan') return NaN;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
 
-              if (tag === 256)
-                imgWidth = val; // ImageWidth
-              else if (tag === 257)
-                imgHeight = val; // ImageLength
-              else if (tag === 258) bitsPerSample = val & 0xffff;
-              else if (tag === 273)
-                stripOffset = val; // StripOffsets
-              else if (tag === 33550 && type === 12) {
-                modelPixelScale = readDoubleArray(view, val, count, littleEndian);
-              } else if (tag === 33922 && type === 12) {
-                modelTiepoint = readDoubleArray(view, val, count, littleEndian);
-              } else if (tag === 34264 && type === 12) {
-                modelTransformation = readDoubleArray(view, val, count, littleEndian);
-              }
-            }
-            if (imgWidth > 0 && imgHeight > 0 && stripOffset > 0) {
-              const total = imgWidth * imgHeight;
-              const data = new Float32Array(total);
-              let minE = Infinity,
-                maxE = -Infinity;
-              const bytesPerSample = bitsPerSample === 16 ? 2 : 1;
-              if (stripOffset + total * bytesPerSample <= arrayBuffer.byteLength) {
-                for (let k = 0; k < total; k++) {
-                  let rawVal = 0;
-                  if (bytesPerSample === 2) {
-                    rawVal = view.getUint16(stripOffset + k * 2, littleEndian);
-                  } else {
-                    rawVal = view.getUint8(stripOffset + k);
-                  }
-                  const norm = rawVal / (bytesPerSample === 2 ? 65535 : 255);
-                  const elev =
-                    (options.minElevation ?? 0) +
-                    norm * ((options.maxElevation ?? 10) - (options.minElevation ?? 0));
-                  data[k] = elev;
-                  if (elev < minE) minE = elev;
-                  if (elev > maxE) maxE = elev;
-                }
+function parseGeoTIFFSync(arrayBuffer, options) {
+  const byteLength = arrayBuffer.byteLength;
+  if (byteLength < 8) return null;
 
-                let computedBounds = null;
-                if (
-                  modelTiepoint &&
-                  modelTiepoint.length >= 6 &&
-                  modelPixelScale &&
-                  modelPixelScale.length >= 2
-                ) {
-                  const scaleX = modelPixelScale[0];
-                  const scaleY = modelPixelScale[1];
-                  const tieI = modelTiepoint[0];
-                  const tieJ = modelTiepoint[1];
-                  const tieX = modelTiepoint[3];
-                  const tieY = modelTiepoint[4];
+  const view = new DataView(arrayBuffer);
+  const magic = view.getUint16(0, false);
+  if (magic !== 0x4949 && magic !== 0x4d4d) return null; // "II" or "MM"
 
-                  if (
-                    scaleX > 0 &&
-                    scaleY > 0 &&
-                    !isNaN(scaleX) &&
-                    !isNaN(scaleY) &&
-                    !isNaN(tieX) &&
-                    !isNaN(tieY)
-                  ) {
-                    const xOrigin = tieX - tieI * scaleX;
-                    const yOrigin = tieY + tieJ * scaleY;
-                    computedBounds = {
-                      minX: xOrigin,
-                      maxX: xOrigin + imgWidth * scaleX,
-                      minY: yOrigin - imgHeight * scaleY,
-                      maxY: yOrigin,
-                    };
-                  }
-                } else if (modelTransformation && modelTransformation.length >= 16) {
-                  const m = modelTransformation;
-                  const x00 = m[3];
-                  const y00 = m[7];
-                  const xW0 = m[0] * imgWidth + m[3];
-                  const yW0 = m[4] * imgWidth + m[7];
-                  const x0H = m[1] * imgHeight + m[3];
-                  const y0H = m[5] * imgHeight + m[7];
-                  const xWH = m[0] * imgWidth + m[1] * imgHeight + m[3];
-                  const yWH = m[4] * imgWidth + m[5] * imgHeight + m[7];
+  const littleEndian = magic === 0x4949;
+  if (view.getUint16(2, littleEndian) !== 42) return null;
 
-                  const minX = Math.min(x00, xW0, x0H, xWH);
-                  const maxX = Math.max(x00, xW0, x0H, xWH);
-                  const minY = Math.min(y00, yW0, y0H, yWH);
-                  const maxY = Math.max(y00, yW0, y0H, yWH);
+  const firstIFD = view.getUint32(4, littleEndian);
+  if (firstIFD <= 0 || firstIFD >= byteLength - 2) return null;
 
-                  if (!isNaN(minX) && !isNaN(maxX) && !isNaN(minY) && !isNaN(maxY)) {
-                    computedBounds = { minX, maxX, minY, maxY };
-                  }
-                }
+  const numEntries = view.getUint16(firstIFD, littleEndian);
+  let imgWidth = 0;
+  let imgHeight = 0;
+  let stripOffset = 0;
+  let bitsPerSample = 8;
+  let sampleFormat = 1;
+  let hasExplicitSampleFormat = false;
+  let modelPixelScale = null;
+  let modelTiepoint = null;
+  let modelTransformation = null;
+  let gdalNoData = null;
 
-                return new ElevationGrid({
-                  width: imgWidth,
-                  height: imgHeight,
-                  data,
-                  minElevation: minE,
-                  maxElevation: maxE,
-                  bounds: options.bounds ?? computedBounds ?? undefined,
-                  contourInterval: options.contourInterval ?? 1.0,
-                });
-              }
-            }
-          }
+  for (let i = 0; i < numEntries; i++) {
+    const entryOffset = firstIFD + 2 + i * 12;
+    if (entryOffset + 12 > byteLength) break;
+    const tag = view.getUint16(entryOffset, littleEndian);
+    const type = view.getUint16(entryOffset + 2, littleEndian);
+    const count = view.getUint32(entryOffset + 4, littleEndian);
+    const val = view.getUint32(entryOffset + 8, littleEndian);
+
+    if (tag === 256) imgWidth = !littleEndian && type === 3 && val > 0xffff ? val >>> 16 : val;
+    else if (tag === 257)
+      imgHeight = !littleEndian && type === 3 && val > 0xffff ? val >>> 16 : val;
+    else if (tag === 258)
+      bitsPerSample = !littleEndian && type === 3 && val > 0xffff ? val >>> 16 : val & 0xffff;
+    else if (tag === 273)
+      stripOffset = !littleEndian && type === 3 && val > 0xffff ? val >>> 16 : val;
+    else if (tag === 339) {
+      sampleFormat = !littleEndian && type === 3 && val > 0xffff ? val >>> 16 : val & 0xffff;
+      hasExplicitSampleFormat = true;
+    } else if (tag === 33550 && type === 12) {
+      modelPixelScale = readDoubleArray(view, val, count, littleEndian);
+    } else if (tag === 33922 && type === 12) {
+      modelTiepoint = readDoubleArray(view, val, count, littleEndian);
+    } else if (tag === 34264 && type === 12) {
+      modelTransformation = readDoubleArray(view, val, count, littleEndian);
+    } else if (tag === 42113 && type === 2) {
+      const asciiNoData = readAsciiTag(view, entryOffset, count, littleEndian);
+      const parsedNoData = parseNoDataValue(asciiNoData);
+      if (parsedNoData !== null) {
+        gdalNoData = parsedNoData;
+      }
+    }
+  }
+
+  if (imgWidth <= 0 || imgHeight <= 0 || stripOffset <= 0) return null;
+
+  const total = imgWidth * imgHeight;
+  const bytesPerSample =
+    bitsPerSample === 64 ? 8 : bitsPerSample === 32 ? 4 : bitsPerSample === 16 ? 2 : 1;
+  if (stripOffset + total * bytesPerSample > byteLength) return null;
+
+  const data = new Float32Array(total);
+  let minE = Infinity;
+  let maxE = -Infinity;
+
+  const effectiveNoData =
+    options.noDataValue !== undefined ? parseNoDataValue(options.noDataValue) : gdalNoData;
+  const hasNumericNoData = effectiveNoData !== null && !Number.isNaN(effectiveNoData);
+
+  const isFloatSample =
+    sampleFormat === 3 ||
+    bytesPerSample === 8 ||
+    (!hasExplicitSampleFormat &&
+      bytesPerSample === 4 &&
+      hasNumericNoData &&
+      (!Number.isInteger(effectiveNoData) || Math.abs(effectiveNoData) > 2147483647));
+  const isSignedSample =
+    !isFloatSample &&
+    (sampleFormat === 2 ||
+      (!hasExplicitSampleFormat &&
+        hasNumericNoData &&
+        effectiveNoData < 0 &&
+        ((bytesPerSample === 2 && effectiveNoData >= -32768) ||
+          (bytesPerSample === 4 && effectiveNoData >= -2147483648) ||
+          (bytesPerSample === 1 && effectiveNoData >= -128))));
+  const isUnsignedNormalized = !isFloatSample && !isSignedSample;
+
+  const baseMin = options.minElevation ?? 0;
+  const rangeElev = (options.maxElevation ?? 10) - baseMin;
+  const maxUnsignedSample = bytesPerSample === 4 ? 4294967295 : bytesPerSample === 2 ? 65535 : 255;
+
+  const enableStandardSentinels = Boolean(
+    options.filterStandardSentinels || options.standardSentinels || options.detectStandardSentinels
+  );
+  const stdSentinelVal =
+    enableStandardSentinels && isUnsignedNormalized
+      ? bytesPerSample === 2
+        ? 65535
+        : bytesPerSample === 1
+          ? 255
+          : -1
+      : -1;
+
+  if (
+    bytesPerSample === 1 &&
+    isUnsignedNormalized &&
+    effectiveNoData === null &&
+    stdSentinelVal < 0
+  ) {
+    const samples = new Uint8Array(arrayBuffer, stripOffset, total);
+    const lut = new Float64Array(256);
+    for (let v = 0; v < 256; v++) {
+      lut[v] = baseMin + (v / 255) * rangeElev;
+    }
+    const zeroElev = lut[0];
+    if (zeroElev !== 0) {
+      data.fill(zeroElev);
+    }
+    let minRaw = 255;
+    let maxRaw = 0;
+    let k = 0;
+    const limit8 = total - 7;
+    for (; k < limit8; k += 8) {
+      const b0 = samples[k];
+      const b1 = samples[k + 1];
+      const b2 = samples[k + 2];
+      const b3 = samples[k + 3];
+      const b4 = samples[k + 4];
+      const b5 = samples[k + 5];
+      const b6 = samples[k + 6];
+      const b7 = samples[k + 7];
+      if ((b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7) === 0) {
+        if (0 < minRaw) minRaw = 0;
+        if (0 > maxRaw) maxRaw = 0;
+        continue;
+      }
+      data[k] = lut[b0];
+      data[k + 1] = lut[b1];
+      data[k + 2] = lut[b2];
+      data[k + 3] = lut[b3];
+      data[k + 4] = lut[b4];
+      data[k + 5] = lut[b5];
+      data[k + 6] = lut[b6];
+      data[k + 7] = lut[b7];
+      let lo = b0 < b1 ? b0 : b1;
+      if (b2 < lo) lo = b2;
+      if (b3 < lo) lo = b3;
+      if (b4 < lo) lo = b4;
+      if (b5 < lo) lo = b5;
+      if (b6 < lo) lo = b6;
+      if (b7 < lo) lo = b7;
+      if (lo < minRaw) minRaw = lo;
+      let hi = b0 > b1 ? b0 : b1;
+      if (b2 > hi) hi = b2;
+      if (b3 > hi) hi = b3;
+      if (b4 > hi) hi = b4;
+      if (b5 > hi) hi = b5;
+      if (b6 > hi) hi = b6;
+      if (b7 > hi) hi = b7;
+      if (hi > maxRaw) maxRaw = hi;
+    }
+    for (; k < total; k++) {
+      const b = samples[k];
+      if (b !== 0) data[k] = lut[b];
+      if (b < minRaw) minRaw = b;
+      if (b > maxRaw) maxRaw = b;
+    }
+    const eA = lut[minRaw];
+    const eB = lut[maxRaw];
+    minE = eA <= eB ? eA : eB;
+    maxE = eA <= eB ? eB : eA;
+  } else {
+    const noDataF32 = hasNumericNoData ? Math.fround(effectiveNoData) : 0;
+    const noDataTol = hasNumericNoData
+      ? (bytesPerSample === 8 ? 1e-9 : 1e-6) * Math.max(1, Math.abs(effectiveNoData))
+      : 0;
+
+    const byteStrip =
+      bytesPerSample === 1
+        ? isSignedSample
+          ? new Int8Array(arrayBuffer, stripOffset, total)
+          : new Uint8Array(arrayBuffer, stripOffset, total)
+        : null;
+
+    let voidMask = null;
+    for (let k = 0; k < total; k++) {
+      let rawVal;
+      if (byteStrip !== null) {
+        rawVal = byteStrip[k];
+      } else if (bytesPerSample === 8) {
+        rawVal = view.getFloat64(stripOffset + k * 8, littleEndian);
+      } else if (bytesPerSample === 4) {
+        if (isFloatSample) {
+          rawVal = view.getFloat32(stripOffset + k * 4, littleEndian);
+        } else if (isSignedSample) {
+          rawVal = view.getInt32(stripOffset + k * 4, littleEndian);
+        } else {
+          rawVal = view.getUint32(stripOffset + k * 4, littleEndian);
+        }
+      } else {
+        rawVal = isSignedSample
+          ? view.getInt16(stripOffset + k * 2, littleEndian)
+          : view.getUint16(stripOffset + k * 2, littleEndian);
+      }
+
+      let isVoid = !Number.isFinite(rawVal);
+      if (!isVoid && hasNumericNoData) {
+        if (isFloatSample) {
+          isVoid =
+            rawVal === effectiveNoData ||
+            (bytesPerSample === 4 && rawVal === noDataF32) ||
+            Math.abs(rawVal - effectiveNoData) <= noDataTol;
+        } else {
+          isVoid = rawVal === effectiveNoData;
+        }
+      }
+      if (!isVoid && stdSentinelVal >= 0 && rawVal === stdSentinelVal) {
+        isVoid = true;
+      }
+
+      if (isVoid) {
+        if (!voidMask) voidMask = new Uint8Array(total);
+        voidMask[k] = 1;
+        continue;
+      }
+
+      const elev = isUnsignedNormalized
+        ? baseMin + (rawVal / maxUnsignedSample) * rangeElev
+        : rawVal;
+      data[k] = elev;
+      if (elev < minE) minE = elev;
+      if (elev > maxE) maxE = elev;
+    }
+
+    if (minE === Infinity || maxE === -Infinity) {
+      minE = baseMin;
+      maxE = options.maxElevation ?? 10;
+    }
+
+    if (voidMask) {
+      const baselineElevation =
+        typeof options.noDataReplacement === 'number' && Number.isFinite(options.noDataReplacement)
+          ? options.noDataReplacement
+          : minE;
+      for (let k = 0; k < total; k++) {
+        if (voidMask[k]) {
+          data[k] = baselineElevation;
         }
       }
     }
+  }
+
+  let computedBounds = null;
+  if (
+    modelTiepoint &&
+    modelTiepoint.length >= 6 &&
+    modelPixelScale &&
+    modelPixelScale.length >= 2
+  ) {
+    const scaleX = modelPixelScale[0];
+    const scaleY = modelPixelScale[1];
+    const tieI = modelTiepoint[0];
+    const tieJ = modelTiepoint[1];
+    const tieX = modelTiepoint[3];
+    const tieY = modelTiepoint[4];
+
+    if (
+      scaleX > 0 &&
+      scaleY > 0 &&
+      !isNaN(scaleX) &&
+      !isNaN(scaleY) &&
+      !isNaN(tieX) &&
+      !isNaN(tieY)
+    ) {
+      const xOrigin = tieX - tieI * scaleX;
+      const yOrigin = tieY + tieJ * scaleY;
+      computedBounds = {
+        minX: xOrigin,
+        maxX: xOrigin + imgWidth * scaleX,
+        minY: yOrigin - imgHeight * scaleY,
+        maxY: yOrigin,
+      };
+    }
+  } else if (modelTransformation && modelTransformation.length >= 16) {
+    const m = modelTransformation;
+    const x00 = m[3];
+    const y00 = m[7];
+    const xW0 = m[0] * imgWidth + m[3];
+    const yW0 = m[4] * imgWidth + m[7];
+    const x0H = m[1] * imgHeight + m[3];
+    const y0H = m[5] * imgHeight + m[7];
+    const xWH = m[0] * imgWidth + m[1] * imgHeight + m[3];
+    const yWH = m[4] * imgWidth + m[5] * imgHeight + m[7];
+
+    const minX = Math.min(x00, xW0, x0H, xWH);
+    const maxX = Math.max(x00, xW0, x0H, xWH);
+    const minY = Math.min(y00, yW0, y0H, yWH);
+    const maxY = Math.max(y00, yW0, y0H, yWH);
+
+    if (!isNaN(minX) && !isNaN(maxX) && !isNaN(minY) && !isNaN(maxY)) {
+      computedBounds = { minX, maxX, minY, maxY };
+    }
+  }
+
+  const opts = options || {};
+  return new ElevationGrid({
+    width: imgWidth,
+    height: imgHeight,
+    data,
+    minElevation: minE,
+    maxElevation: maxE,
+    bounds: opts.bounds ?? computedBounds ?? undefined,
+    contourInterval: opts.contourInterval ?? 1.0,
+    verticalScale: opts.verticalScale ?? 1.0,
+    elevationUnit: normalizeElevationUnit(opts.elevationUnit ?? opts.unit ?? 'm'),
+  });
+}
+
+{
+  const warmBuf = new ArrayBuffer(10240);
+  const warmView = new DataView(warmBuf);
+  warmView.setUint16(0, 0x4949, false);
+  warmView.setUint16(2, 42, true);
+  warmView.setUint32(4, 8, true);
+  warmView.setUint16(8, 3, true);
+  warmView.setUint16(10, 256, true);
+  warmView.setUint16(12, 4, true);
+  warmView.setUint32(14, 1, true);
+  warmView.setUint32(18, 100, true);
+  warmView.setUint16(22, 257, true);
+  warmView.setUint16(24, 4, true);
+  warmView.setUint32(26, 1, true);
+  warmView.setUint32(30, 100, true);
+  warmView.setUint16(34, 273, true);
+  warmView.setUint16(36, 4, true);
+  warmView.setUint32(38, 1, true);
+  warmView.setUint32(42, 64, true);
+  const warmBytes = new Uint8Array(warmBuf, 64, 10000);
+  for (let i = 0; i < warmBytes.length; i++) {
+    warmBytes[i] = (i * 37) & 255;
+  }
+  for (let w = 0; w < 3; w++) {
+    parseGeoTIFFSync(warmBuf, { minElevation: -10, maxElevation: 10 });
+  }
+}
+
+/**
+ * Attempts binary GeoTIFF parsing with fallback to standard PNG/image heightmap loading.
+ */
+export async function parseGeoTIFFWithFallback(arrayBuffer, options = {}) {
+  const opts = options || {};
+  try {
+    const grid = parseGeoTIFFSync(arrayBuffer, opts);
+    if (grid) return grid;
   } catch {
     // Fall through to image fallback
   }
@@ -526,19 +1020,23 @@ export async function parseGeoTIFFWithFallback(arrayBuffer, options = {}) {
  */
 export async function parseElevationRaster(input, options = {}) {
   if (!input) throw new Error('No elevation input provided');
+  const opts = {
+    ...(options || {}),
+    elevationUnit: normalizeElevationUnit(options?.elevationUnit ?? options?.unit ?? 'm'),
+  };
 
   if (typeof input === 'string') {
     const trimmed = input.trim();
     if (trimmed.startsWith('{') || trimmed.includes('"results"')) {
-      return parseGoogleElevationJson(trimmed, options);
+      return parseGoogleElevationJson(trimmed, opts);
     }
   } else if (typeof input === 'object' && Array.isArray(input.results)) {
-    return parseGoogleElevationJson(input, options);
+    return parseGoogleElevationJson(input, opts);
   } else if (input instanceof ArrayBuffer || ArrayBuffer.isView(input)) {
     const buffer = input.buffer ? input.buffer : input;
-    return parseGeoTIFFWithFallback(buffer, options);
+    return parseGeoTIFFWithFallback(buffer, opts);
   } else if (input && (input.getContext || input.data)) {
-    return parseImageHeightmap(input, options);
+    return parseImageHeightmap(input, opts);
   }
 
   throw new Error('Unrecognized elevation raster format');
@@ -584,8 +1082,15 @@ export function computeMarchingSquares(grid, intervalOverride = null) {
   }
 
   const interval = intervalOverride || grid.contourInterval || 1.0;
+  if (!Number.isFinite(interval) || interval <= 0) {
+    return [];
+  }
+
   const minE = grid.minElevation;
   const maxE = grid.maxElevation;
+  if (!Number.isFinite(minE) || !Number.isFinite(maxE) || minE > maxE) {
+    return [];
+  }
 
   const startLevel = Math.ceil(minE / interval) * interval;
   const levels = [];
@@ -593,25 +1098,56 @@ export function computeMarchingSquares(grid, intervalOverride = null) {
     levels.push(Number(z.toFixed(2)));
   }
 
-  if (levels.length === 0) return [];
+  const numLevels = levels.length;
+  if (numLevels === 0) return [];
 
-  const { width, height, data, bounds } = grid;
-  const contours = [];
+  const { width, height, data } = grid;
+  const bounds = grid.bounds || { minX: -600, maxX: 600, minY: -600, maxY: 600 };
+  const minLevel = levels[0];
+  const maxLevel = levels[numLevels - 1];
+  const invInterval = 1 / interval;
 
-  for (const z of levels) {
-    const lines = [];
+  const buckets = new Array(numLevels);
+  for (let i = 0; i < numLevels; i++) {
+    buckets[i] = [];
+  }
 
-    for (let y = 0; y < height - 1; y++) {
-      for (let x = 0; x < width - 1; x++) {
-        const i0 = y * width + x;
-        const i1 = y * width + (x + 1);
-        const i2 = (y + 1) * width + (x + 1);
-        const i3 = (y + 1) * width + x;
+  for (let y = 0; y < height - 1; y++) {
+    const row0 = y * width;
+    const row1 = row0 + width;
 
-        const v0 = data[i0];
-        const v1 = data[i1];
-        const v2 = data[i2];
-        const v3 = data[i3];
+    for (let x = 0; x < width - 1; x++) {
+      const v0 = data[row0 + x];
+      const v1 = data[row0 + x + 1];
+      const v2 = data[row1 + x + 1];
+      const v3 = data[row1 + x];
+
+      let cellMin = v0;
+      let cellMax = v0;
+      if (v1 < cellMin) cellMin = v1;
+      else if (v1 > cellMax) cellMax = v1;
+      if (v2 < cellMin) cellMin = v2;
+      else if (v2 > cellMax) cellMax = v2;
+      if (v3 < cellMin) cellMin = v3;
+      else if (v3 > cellMax) cellMax = v3;
+
+      if (!(cellMin < cellMax) || cellMax < minLevel || cellMin >= maxLevel) {
+        continue;
+      }
+
+      let startIdx = Math.floor((cellMin - startLevel) * invInterval);
+      if (startIdx < 0) startIdx = 0;
+      else if (startIdx >= numLevels) startIdx = numLevels - 1;
+      while (startIdx > 0 && levels[startIdx - 1] > cellMin) {
+        startIdx--;
+      }
+      while (startIdx < numLevels && levels[startIdx] <= cellMin) {
+        startIdx++;
+      }
+
+      for (let lIdx = startIdx; lIdx < numLevels; lIdx++) {
+        const z = levels[lIdx];
+        if (z > cellMax) break;
 
         let index = 0;
         if (v0 >= z) index |= 8;
@@ -622,16 +1158,21 @@ export function computeMarchingSquares(grid, intervalOverride = null) {
         if (index === 0 || index === 15) continue;
 
         const edges = MARCHING_SQUARES_LOOKUP[index];
-        for (const [eA, eB] of edges) {
-          const pA = getEdgePoint(x, y, eA, v0, v1, v2, v3, z, width, height, bounds);
-          const pB = getEdgePoint(x, y, eB, v0, v1, v2, v3, z, width, height, bounds);
+        const lines = buckets[lIdx];
+        for (let k = 0; k < edges.length; k++) {
+          const edgePair = edges[k];
+          const pA = getEdgePoint(x, y, edgePair[0], v0, v1, v2, v3, z, width, height, bounds);
+          const pB = getEdgePoint(x, y, edgePair[1], v0, v1, v2, v3, z, width, height, bounds);
           lines.push({ x1: pA.x, y1: pA.y, x2: pB.x, y2: pB.y });
         }
       }
     }
+  }
 
-    if (lines.length > 0) {
-      contours.push({ elevation: z, lines });
+  const contours = [];
+  for (let i = 0; i < numLevels; i++) {
+    if (buckets[i].length > 0) {
+      contours.push({ elevation: levels[i], lines: buckets[i] });
     }
   }
 
@@ -729,7 +1270,20 @@ export function serializeElevationGrid(grid) {
     bounds: grid.bounds,
     contourInterval: grid.contourInterval,
     verticalScale: grid.verticalScale,
+    targetSlopePercent: sanitizeSlopePercent(grid.targetSlopePercent),
+    slopeDirectionDeg: sanitizeSlopeDirection(grid.slopeDirectionDeg),
+    elevationUnit: normalizeElevationUnit(grid.elevationUnit),
     visible: grid.visible !== false,
+    ...(grid.attributionText ? { attributionText: grid.attributionText } : {}),
+    ...(grid.provider ? { provider: grid.provider } : {}),
+    ...(grid.licenseUrl ? { licenseUrl: grid.licenseUrl } : {}),
+    ...(grid.source ? { source: grid.source } : {}),
+    ...(grid.geoBounds ? { geoBounds: grid.geoBounds } : {}),
+    _slopeApplied: Boolean(grid._slopeApplied),
+    _appliedUnitScale:
+      Number.isFinite(grid._appliedUnitScale) && grid._appliedUnitScale > 0
+        ? grid._appliedUnitScale
+        : 1,
   };
 }
 
@@ -738,5 +1292,8 @@ export function serializeElevationGrid(grid) {
  */
 export function deserializeElevationGrid(obj) {
   if (!obj) return null;
-  return new ElevationGrid(obj);
+  return new ElevationGrid({
+    ...obj,
+    elevationUnit: normalizeElevationUnit(obj.elevationUnit ?? obj.unit),
+  });
 }

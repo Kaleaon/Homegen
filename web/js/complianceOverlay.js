@@ -1,5 +1,7 @@
 // Spatial compliance adapter converting document state & rule reports into an overlay scene graph.
 import {
+  WALLS,
+  wallSeg,
   wallPoint,
   interior,
   interiorPolygonData,
@@ -13,12 +15,16 @@ import {
 } from './geometry.js';
 import { ROOM_TYPES, ITEM_BY_ID, OPENING_BY_ID, openingMetrics } from './catalog.js';
 import { openingInfo } from './codes.js';
-import { getToken } from './kthemeTokens.js';
+import { getToken, subscribe, clearTokenCache } from './kthemeTokens.js';
+import { formatFractionalInches } from './dimensionFormatter.js';
 
-const fmt = (inches) =>
-  `${Math.floor(inches / 12)}'${Math.round(inches % 12) ? ` ${Math.round(inches % 12)}"` : ' 0"'}`;
+const fmt = (inches) => formatFractionalInches(inches, { includeZeroInches: true });
 
 const SPATIAL_GRID_CELL_SIZE = 64;
+
+export function getSpatialCellKey(col, row) {
+  return ((col + 0x8000) << 16) | ((row + 0x8000) & 0xffff);
+}
 
 function fnv1aHash(str) {
   let hash = 2166136261;
@@ -36,7 +42,8 @@ function computeStateHash(state) {
 
   let str = `${state.version || 0}:${state.levels || 1}:${state.rooms?.length || 0};`;
   for (const r of state.rooms || []) {
-    str += `${r.id}:${r.type}:${r.level || 0}:${r.x}:${r.y}:${r.w}:${r.h}:${r.ceiling}:${r.floor}:${r.cladding};`;
+    const ptsKey = Array.isArray(r.points) ? r.points.map((p) => `${p.x},${p.y}`).join('|') : '';
+    str += `${r.id}:${r.type}:${r.level || 0}:${r.x}:${r.y}:${r.w}:${r.h}:${ptsKey}:${r.ceiling}:${r.floor}:${r.cladding};`;
     if (r.items) {
       for (const i of r.items) {
         str += `${i.id}:${i.type}:${i.x}:${i.y}:${i.rot}:${i.wall}:${i.offset};`;
@@ -51,7 +58,7 @@ function computeStateHash(state) {
   return fnv1aHash(str);
 }
 
-export class SpatialOverlayNode {
+class SpatialOverlayNode {
   constructor(id, type, bounds, data = {}) {
     this.id = id;
     this.type = type; // 'violation' | 'fixtureClearance' | 'egressReach' | 'constraintHandle' | 'dimensionLabel' | 'activeDragRejection'
@@ -69,9 +76,72 @@ export class ComplianceOverlayScene {
     this.itemIndex = new Map();
     this.openingIndex = new Map();
     this.spatialGrid = new Map();
+    this._seenItemIds = new Set();
     this.lastState = null;
+    this.lastStateNextId = null;
+    this.lastRooms = null;
+    this.lastExplicitStateHash = null;
     this.lastStateHash = null;
+    this.lastReport = null;
+    this.lastOptions = null;
     this.options = options;
+    this._themeRafId = null;
+    this._unsubscribeTheme = subscribe(() => this._handleThemeChange());
+  }
+
+  /**
+   * Handles Ktheme token / theme mutations by refreshing node token colors
+   * and scheduling a safe animation-frame re-query and canvas redraw.
+   */
+  _handleThemeChange() {
+    if (this.lastState) {
+      this.update(this.lastState, this.lastReport, this.lastOptions || {});
+    }
+
+    const raf =
+      typeof globalThis.requestAnimationFrame === 'function'
+        ? globalThis.requestAnimationFrame.bind(globalThis)
+        : null;
+
+    const runDeferredRefresh = () => {
+      this._themeRafId = null;
+      const targetCanvas = this.options?.canvas || this.lastOptions?.canvas || null;
+      if (
+        targetCanvas &&
+        typeof targetCanvas.isConnected === 'boolean' &&
+        !targetCanvas.isConnected
+      ) {
+        return;
+      }
+      clearTokenCache();
+      if (this.lastState) {
+        this.update(this.lastState, this.lastReport, this.lastOptions || {});
+      }
+      const onRedraw = this.options?.onRedraw || this.options?.redraw;
+      if (typeof onRedraw === 'function') {
+        onRedraw();
+      }
+    };
+
+    if (raf) {
+      if (this._themeRafId !== null && typeof globalThis.cancelAnimationFrame === 'function') {
+        globalThis.cancelAnimationFrame(this._themeRafId);
+      }
+      this._themeRafId = raf(runDeferredRefresh);
+    } else {
+      const targetCanvas = this.options?.canvas || this.lastOptions?.canvas || null;
+      if (
+        targetCanvas &&
+        typeof targetCanvas.isConnected === 'boolean' &&
+        !targetCanvas.isConnected
+      ) {
+        return;
+      }
+      const onRedraw = this.options?.onRedraw || this.options?.redraw;
+      if (typeof onRedraw === 'function') {
+        onRedraw();
+      }
+    }
   }
 
   /**
@@ -122,7 +192,7 @@ export class ComplianceOverlayScene {
 
             for (let col = minCol; col <= maxCol; col++) {
               for (let row = minRow; row <= maxRow; row++) {
-                const cellKey = `${col},${row}`;
+                const cellKey = getSpatialCellKey(col, row);
                 let bin = this.spatialGrid.get(cellKey);
                 if (!bin) {
                   bin = [];
@@ -171,12 +241,13 @@ export class ComplianceOverlayScene {
     const minRow = Math.floor(zone.y / SPATIAL_GRID_CELL_SIZE);
     const maxRow = Math.floor((zone.y + zone.h) / SPATIAL_GRID_CELL_SIZE);
 
-    const seenItemIds = new Set();
+    const seenItemIds = this._seenItemIds;
+    seenItemIds.clear();
     const candidates = [];
 
     for (let col = minCol; col <= maxCol; col++) {
       for (let row = minRow; row <= maxRow; row++) {
-        const bin = this.spatialGrid.get(`${col},${row}`);
+        const bin = this.spatialGrid.get(getSpatialCellKey(col, row));
         if (bin) {
           for (const itemEntry of bin) {
             if (itemEntry.room.id === roomId && !seenItemIds.has(itemEntry.item.id)) {
@@ -188,6 +259,7 @@ export class ComplianceOverlayScene {
       }
     }
 
+    seenItemIds.clear();
     return candidates;
   }
 
@@ -200,13 +272,28 @@ export class ComplianceOverlayScene {
     const curLevel = options.curLevel ?? 0;
     const selection = options.selection || null;
     const drag = options.drag || null;
+    const view = options.view || { scale: 1, ox: 0, oy: 0 };
+    const scale = Math.max(0.01, view.scale || 1);
 
-    const stateHash = options.stateHash ?? computeStateHash(state);
+    const explicitStateHash = state._hash ?? state.hash ?? null;
+    const canReuseStateHash =
+      state === this.lastState &&
+      this.lastStateHash !== null &&
+      state.nextId === this.lastStateNextId &&
+      state.rooms === this.lastRooms &&
+      explicitStateHash === this.lastExplicitStateHash;
+    const stateHash =
+      options.stateHash ?? (canReuseStateHash ? this.lastStateHash : computeStateHash(state));
     if (state !== this.lastState || stateHash !== this.lastStateHash) {
       this.rebuildIndexes(state);
       this.lastState = state;
       this.lastStateHash = stateHash;
     }
+    this.lastStateNextId = state.nextId;
+    this.lastRooms = state.rooms;
+    this.lastExplicitStateHash = explicitStateHash;
+    this.lastReport = report;
+    this.lastOptions = options;
 
     // Filter rooms for current level
     const levelRooms = (state.rooms || []).filter((r) => (r.level || 0) === curLevel);
@@ -251,20 +338,25 @@ export class ComplianceOverlayScene {
           const isFixable = !!v.fixable;
           let fixButtonBounds = null;
           if (isFixable) {
-            const btnW = 36;
-            const btnH = 16;
+            // Project screen-space hit button dimensions (36px x 16px) to world coordinates
+            const btnW = 36 / scale;
+            const btnH = 16 / scale;
+            const pad = 4 / scale;
+            const spacing = 4 / scale;
+            const minMargin = 8 / scale;
+
             const key = `${Math.round(bounds.x)},${Math.round(bounds.y)},${Math.round(bounds.w)},${Math.round(bounds.h)}`;
             const idx = fixBadgeCounts.get(key) || 0;
             fixBadgeCounts.set(key, idx + 1);
 
             const fx =
-              bounds.w >= btnW + 8
-                ? bounds.x + bounds.w - btnW - 4
+              bounds.w >= btnW + minMargin
+                ? bounds.x + bounds.w - btnW - pad
                 : bounds.x + (bounds.w - btnW) / 2;
             const fy =
-              bounds.w >= btnW + 8
-                ? bounds.y + 4 + idx * (btnH + 4)
-                : bounds.y - btnH - 2 - idx * (btnH + 4);
+              bounds.w >= btnW + minMargin
+                ? bounds.y + pad + idx * (btnH + spacing)
+                : bounds.y - btnH - 2 / scale - idx * (btnH + spacing);
             fixButtonBounds = { x: fx, y: fy, w: btnW, h: btnH };
           }
           nextNodes.push(
@@ -324,11 +416,11 @@ export class ComplianceOverlayScene {
               itemName: def.name,
               isColliding,
               fillColor: isColliding
-                ? getToken('--ktheme-critical-muted') || 'rgba(232, 64, 64, 0.25)'
-                : getToken('--ktheme-accent-muted') || 'rgba(42, 127, 255, 0.12)',
+                ? getToken('--ktheme-critical-muted')
+                : getToken('--ktheme-accent-muted'),
               borderColor: isColliding
-                ? getToken('--ktheme-critical', '#e84040')
-                : getToken('--ktheme-accent', '#2a7fff'),
+                ? getToken('--ktheme-critical')
+                : getToken('--ktheme-accent'),
               label: `${def.name} Clearance`,
             })
           );
@@ -475,16 +567,58 @@ export class ComplianceOverlayScene {
               isValid,
               color: isValid
                 ? isSelected
-                  ? getToken('--ktheme-accent', '#2a7fff')
-                  : getToken('--ktheme-border', '#444444')
-                : getToken('--ktheme-critical', '#f87171'),
+                  ? getToken('--ktheme-accent')
+                  : getToken('--ktheme-border')
+                : getToken('--ktheme-critical'),
             }
           )
         );
       }
 
+      // Per-wall dimension label nodes for selected/active rooms
+      if (isSelected) {
+        const wallCount = pts.length;
+        for (let wIdx = 0; wIdx < wallCount; wIdx++) {
+          const wallKey = wallCount === 4 ? WALLS[wIdx] : String(wIdx);
+          const seg = wallSeg(room, wIdx);
+          if (seg.len <= 0) continue;
+          const p1 = { x: seg.ax, y: seg.ay };
+          const p2 = { x: seg.ax + seg.dx * seg.len, y: seg.ay + seg.dy * seg.len };
+          const midX = (p1.x + p2.x) / 2 - seg.nx * 10;
+          const midY = (p1.y + p2.y) / 2 - seg.ny * 10;
+          const wallDimText = fmt(seg.len);
+          nextNodes.push(
+            new SpatialOverlayNode(
+              `node:wall-dim:${room.id}:${wallKey}`,
+              'wallDimensionLabel',
+              {
+                x: midX - 24,
+                y: midY - 10,
+                w: 48,
+                h: 20,
+              },
+              {
+                roomId: room.id,
+                wallKey,
+                wallIndex: wIdx,
+                lengthInches: seg.len,
+                dimensionText: wallDimText,
+                midX,
+                midY,
+                p1,
+                p2,
+                isValid: isValid && seg.len >= 36,
+                isSelected,
+              }
+            )
+          );
+        }
+      }
+
       // Live dimension label node centered at interior polygon centroid
       const { centroid } = roomEntry?.polyData || interiorPolygonData(room);
+      const polyData = roomEntry ? roomEntry.polyData : interiorPolygonData(room);
+      const centroid = polyData ? polyData.centroid : polygonCentroid(pts);
       const clearSpan = getRoomClearSpan(room);
       const minDimVal = clearSpan;
       const dimText =
@@ -586,8 +720,8 @@ export class ComplianceOverlayScene {
                 targetId,
                 violations: relevantViolations,
                 message: mainMsg,
-                haloColor: '#e84040',
-                fillColor: 'rgba(232, 64, 64, 0.22)',
+                haloColor: getToken('--ktheme-critical'),
+                fillColor: getToken('--ktheme-critical-muted'),
               }
             )
           );
@@ -649,15 +783,47 @@ export class ComplianceOverlayScene {
   /**
    * Hit test point against interactive nodes (handles, badges, clearance nodes).
    */
-  hitTest(point, view = { scale: 1 }) {
+  hitTest(point, view = { scale: 1 }, isScreen = false) {
     if (!point) return null;
-    const tol = 8 / view.scale;
+    const scale = view.scale || 1;
+    const testPoint = isScreen
+      ? { x: (point.x - (view.ox || 0)) / scale, y: (point.y - (view.oy || 0)) / scale }
+      : point;
+    const tol = 8 / scale;
 
     // Test constraint handles first
     for (const n of this.getNodesByType('constraintHandle')) {
-      const dx = point.x - n.bounds.x;
-      const dy = point.y - n.bounds.y;
+      const dx = testPoint.x - n.bounds.x;
+      const dy = testPoint.y - n.bounds.y;
       if (Math.hypot(dx, dy) <= tol + 4) return n;
+    }
+
+    // Test per-wall dimension badges (interactive inline HUD triggers)
+    for (const n of this.getNodesByType('wallDimensionLabel')) {
+      const b = n.bounds;
+      if (
+        testPoint.x >= b.x - tol * 0.5 &&
+        testPoint.x <= b.x + b.w + tol * 0.5 &&
+        testPoint.y >= b.y - tol * 0.5 &&
+        testPoint.y <= b.y + b.h + tol * 0.5
+      ) {
+        return n;
+      }
+    }
+
+    // Test room center dimension labels
+    for (const n of this.getNodesByType('dimensionLabel')) {
+      const b = n.bounds;
+      const halfW = (b.w || 80) / 2;
+      const halfH = (b.h || 20) / 2;
+      if (
+        testPoint.x >= b.x - halfW &&
+        testPoint.x <= b.x + halfW &&
+        testPoint.y >= b.y - halfH &&
+        testPoint.y <= b.y + halfH
+      ) {
+        return n;
+      }
     }
 
     // Test violation fix buttons (topmost first)
@@ -667,10 +833,10 @@ export class ComplianceOverlayScene {
       const fb = n.data?.fixButtonBounds;
       if (
         fb &&
-        point.x >= fb.x &&
-        point.x <= fb.x + fb.w &&
-        point.y >= fb.y &&
-        point.y <= fb.y + fb.h
+        testPoint.x >= fb.x &&
+        testPoint.x <= fb.x + fb.w &&
+        testPoint.y >= fb.y &&
+        testPoint.y <= fb.y + fb.h
       ) {
         return n;
       }
@@ -679,14 +845,24 @@ export class ComplianceOverlayScene {
     // Test egress badges
     for (const n of this.getNodesByType('egressReach')) {
       const b = n.bounds;
-      if (point.x >= b.x && point.x <= b.x + b.w && point.y >= b.y && point.y <= b.y + b.h)
+      if (
+        testPoint.x >= b.x &&
+        testPoint.x <= b.x + b.w &&
+        testPoint.y >= b.y &&
+        testPoint.y <= b.y + b.h
+      )
         return n;
     }
 
     // Test fixture clearance
     for (const n of this.getNodesByType('fixtureClearance')) {
       const b = n.bounds;
-      if (point.x >= b.x && point.x <= b.x + b.w && point.y >= b.y && point.y <= b.y + b.h)
+      if (
+        testPoint.x >= b.x &&
+        testPoint.x <= b.x + b.w &&
+        testPoint.y >= b.y &&
+        testPoint.y <= b.y + b.h
+      )
         return n;
     }
 
@@ -698,17 +874,31 @@ export class ComplianceOverlayScene {
    */
   invalidateCache() {
     this.lastState = null;
+    this.lastStateNextId = null;
+    this.lastRooms = null;
+    this.lastExplicitStateHash = null;
     this.lastStateHash = null;
     this.roomIndex.clear();
     this.itemIndex.clear();
     this.openingIndex.clear();
     this.spatialGrid.clear();
+    this._seenItemIds.clear();
   }
 
   /**
    * Clean up resources / cached nodes.
    */
   dispose() {
+    if (this._themeRafId !== null && typeof globalThis.cancelAnimationFrame === 'function') {
+      globalThis.cancelAnimationFrame(this._themeRafId);
+      this._themeRafId = null;
+    }
+    if (this._unsubscribeTheme) {
+      this._unsubscribeTheme();
+      this._unsubscribeTheme = null;
+    }
+    this.lastReport = null;
+    this.lastOptions = null;
     this.nodes = [];
     this.nodesById.clear();
     this.invalidateCache();

@@ -327,12 +327,41 @@ export function registerAllEPSG(p = proj4) {
 }
 
 /**
- * Normalizes an EPSG code string (e.g. "3435" -> "EPSG:3435").
+ * Normalizes an EPSG or OGC URN CRS code string (e.g. "3435" -> "EPSG:3435",
+ * "urn:ogc:def:crs:EPSG::2227" -> "EPSG:2227", "urn:ogc:def:crs:OGC:1.3:CRS84" -> "EPSG:4326").
  */
 export function normalizeCode(code) {
-  if (!code || typeof code !== 'string') return '';
-  const trimmed = code.trim().toUpperCase();
+  if (code == null) return '';
+  if (typeof code === 'number') {
+    return Number.isInteger(code) && code > 0 ? `EPSG:${code}` : '';
+  }
+  if (typeof code !== 'string') return '';
+  const raw = code.trim();
+  if (!raw) return '';
+
+  // Preserve case-sensitive proj4 (+proj=...) and WKT (PROJCS[...], GEOGCS[...]) strings
+  if (raw.startsWith('+') || raw.includes('[')) return raw;
+
+  const trimmed = raw.toUpperCase();
   if (/^\d+$/.test(trimmed)) return `EPSG:${trimmed}`;
+
+  // OGC CRS84 and URN variants map to WGS84 (EPSG:4326)
+  if (/^(?:URN:(?:X-)?OGC:DEF:CRS:)?(?:OGC:(?:[^:]*:+)?|)CRS84$/.test(trimmed)) {
+    return 'EPSG:4326';
+  }
+
+  // OGC URN EPSG formats (single colon, double colons, or explicit version e.g. urn:ogc:def:crs:EPSG:7.9:2227)
+  const urnEpsgMatch = trimmed.match(/^URN:(?:X-)?OGC:DEF:CRS:EPSG:(?:[^:]*:+)?(\d+)$/);
+  if (urnEpsgMatch) {
+    return `EPSG:${urnEpsgMatch[1]}`;
+  }
+
+  // Direct EPSG prefix (including EPSG:2227 or EPSG::2227)
+  const epsgMatch = trimmed.match(/^EPSG:+(\d+)$/);
+  if (epsgMatch) {
+    return `EPSG:${epsgMatch[1]}`;
+  }
+
   if (trimmed.startsWith('EPSG:')) return trimmed;
   return trimmed;
 }
@@ -356,4 +385,99 @@ export function getEPSGDefinition(code) {
   if (EPSG_REGISTRY.has(normalized)) return EPSG_REGISTRY.get(normalized);
   if (proj4 && proj4.defs && proj4.defs[normalized]) return proj4.defs[normalized];
   return null;
+}
+
+export const METERS_TO_INCHES = 1 / 0.0254;
+export const US_SURVEY_FOOT_TO_METERS = 1200 / 3937;
+export const INTL_FOOT_TO_METERS = 0.3048;
+
+/**
+ * Extracts the canonical linear unit ('m', 'us-ft', 'ft', 'in', or 'deg') for a CRS code or definition.
+ */
+export function getCRSLinearUnit(codeOrDef) {
+  if (!codeOrDef || typeof codeOrDef !== 'string') return 'm';
+  const raw = codeOrDef.trim();
+  const upper = raw.toUpperCase();
+  if (upper === 'PLAN' || upper === 'LOCAL' || upper === 'INCHES') return 'in';
+
+  const normalized = normalizeCode(raw);
+  if (normalized === 'EPSG:4326') return 'deg';
+
+  const def =
+    getEPSGDefinition(normalized) || (raw.startsWith('+') || raw.includes('[') ? raw : '');
+  if (typeof def === 'string' && def) {
+    if (/\+proj=longlat\b/i.test(def) || /^GEOGCS\[/i.test(def)) return 'deg';
+    const unitsMatch = def.match(/\+units=([^\s]+)/i);
+    if (unitsMatch) return unitsMatch[1].toLowerCase();
+    const wktUnitMatch = def.match(/UNIT\["([^"]+)"/i);
+    if (wktUnitMatch) {
+      const uName = wktUnitMatch[1].toLowerCase();
+      if (uName.includes('degree')) return 'deg';
+      if ((uName.includes('us') && uName.includes('foot')) || uName.includes('ftus')) {
+        return 'us-ft';
+      }
+      if (uName.includes('foot') || uName.includes('feet')) return 'ft';
+      if (uName.includes('inch')) return 'in';
+      if (uName.includes('metre') || uName.includes('meter')) return 'm';
+    }
+  }
+  return 'm';
+}
+
+/**
+ * Resolves the multiplier converting one unit in a projected CRS directly into plan inches.
+ */
+export function getCRSLinearUnitToInches(codeOrDef, explicitUnits = null) {
+  const unitToken = explicitUnits
+    ? String(explicitUnits).trim().toLowerCase()
+    : getCRSLinearUnit(codeOrDef);
+
+  switch (unitToken) {
+    case 'm':
+    case 'meter':
+    case 'meters':
+    case 'metre':
+    case 'metres':
+      return METERS_TO_INCHES;
+    case 'us-ft':
+    case 'us_ft':
+    case 'ftus':
+    case 'foot_us':
+    case 'us survey foot':
+      return US_SURVEY_FOOT_TO_METERS * METERS_TO_INCHES;
+    case 'ft':
+    case 'foot':
+    case 'feet':
+    case 'international_feet':
+      return INTL_FOOT_TO_METERS * METERS_TO_INCHES;
+    case 'in':
+    case 'inch':
+    case 'inches':
+      return 1;
+    case 'cm':
+      return METERS_TO_INCHES / 100;
+    case 'mm':
+      return METERS_TO_INCHES / 1000;
+    case 'km':
+      return METERS_TO_INCHES * 1000;
+    default:
+      break;
+  }
+
+  const raw = typeof codeOrDef === 'string' ? codeOrDef.trim() : '';
+  const def = getEPSGDefinition(raw) || (raw.startsWith('+') || raw.includes('[') ? raw : '');
+  if (typeof def === 'string' && def) {
+    const toMeterMatch = def.match(/\+to_meter=([0-9.eE+-]+)/i);
+    if (toMeterMatch) {
+      const factor = parseFloat(toMeterMatch[1]);
+      if (Number.isFinite(factor) && factor > 0) return factor * METERS_TO_INCHES;
+    }
+    const wktFactorMatch = def.match(/UNIT\["[^"]+",\s*([0-9.eE+-]+)/i);
+    if (wktFactorMatch && !/^GEOGCS\[/i.test(def)) {
+      const factor = parseFloat(wktFactorMatch[1]);
+      if (Number.isFinite(factor) && factor > 0) return factor * METERS_TO_INCHES;
+    }
+  }
+
+  return METERS_TO_INCHES;
 }
