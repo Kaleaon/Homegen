@@ -374,6 +374,7 @@ export function buildDoor3DMesh({
   if (isDouble) {
     // Left Leaf Pivot
     const pivotL = new THREE.Group();
+    pivotL.userData = { role: 'doorPivot', hand: 'left' };
     const hxL = s.ax + s.dx * (opening.offset + jambThickness);
     const hyL = s.ay + s.dy * (opening.offset + jambThickness);
     pivotL.position.set(hxL * S, elevation * S, hyL * S);
@@ -393,6 +394,7 @@ export function buildDoor3DMesh({
 
     // Right Leaf Pivot
     const pivotR = new THREE.Group();
+    pivotR.userData = { role: 'doorPivot', hand: 'right' };
     const hxR = s.ax + s.dx * (opening.offset + opening.width - jambThickness);
     const hyR = s.ay + s.dy * (opening.offset + opening.width - jambThickness);
     pivotR.position.set(hxR * S, elevation * S, hyR * S);
@@ -412,6 +414,7 @@ export function buildDoor3DMesh({
   } else {
     // Single Leaf Pivot
     const pivot = new THREE.Group();
+    pivot.userData = { role: 'doorPivot', hand: 'left' };
     const hx = s.ax + s.dx * (opening.offset + jambThickness);
     const hy = s.ay + s.dy * (opening.offset + jambThickness);
     pivot.position.set(hx * S, elevation * S, hy * S);

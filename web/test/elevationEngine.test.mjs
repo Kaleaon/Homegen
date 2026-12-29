@@ -556,6 +556,7 @@ test('parseElevationRaster falls back to default bounds when GeoTIFF georeferenc
   assert.deepEqual(grid.bounds, { minX: -600, maxX: 600, minY: -600, maxY: 600 });
 });
 
+test('parseGeoTIFFWithFallback reads each raster sample once with bounded IFD work', async (t) => {
 test('parseElevationRaster performs GeoTIFF IFD parsing in under 5 milliseconds', async () => {
   const buffer = createSyntheticGeoTIFF({
     littleEndian: true,
@@ -565,6 +566,17 @@ test('parseElevationRaster performs GeoTIFF IFD parsing in under 5 milliseconds'
     tiepoint: [0.0, 0.0, 0.0, 0.0, 100.0, 0.0],
   });
 
+  // Count work rather than elapsed time: parallel CI can deschedule a fast
+  // parser for longer than 5 ms without any algorithmic regression.
+  const sampleReads = t.mock.method(DataView.prototype, 'getUint8');
+  const tagReads = t.mock.method(DataView.prototype, 'getUint16');
+  const grid = await parseGeoTIFFWithFallback(buffer);
+  assert.equal(grid.width, 100);
+  assert.equal(grid.height, 100);
+  assert.equal(grid.data.length, 10000);
+  assert.equal(sampleReads.mock.callCount(), 10000);
+  assert.ok(tagReads.mock.callCount() < 100, 'IFD work must be independent of raster area');
+  assert.deepEqual(grid.bounds, { minX: 0, maxX: 100, minY: 0, maxY: 100 });
   const start = performance.now();
   await parseElevationRaster(buffer);
   const duration = performance.now() - start;

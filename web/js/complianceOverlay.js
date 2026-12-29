@@ -12,7 +12,6 @@ import {
   rectsOverlap,
   floorAreaSqFt,
   getRoomClearSpan,
-  polygonCentroid,
 } from './geometry.js';
 import { ROOM_TYPES, ITEM_BY_ID, OPENING_BY_ID, openingMetrics } from './catalog.js';
 import { openingInfo } from './codes.js';
@@ -617,6 +616,7 @@ export class ComplianceOverlayScene {
       }
 
       // Live dimension label node centered at interior polygon centroid
+      const { centroid } = roomEntry?.polyData || interiorPolygonData(room);
       const polyData = roomEntry ? roomEntry.polyData : interiorPolygonData(room);
       const centroid = polyData ? polyData.centroid : polygonCentroid(pts);
       const clearSpan = getRoomClearSpan(room);

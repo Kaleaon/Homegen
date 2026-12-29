@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { newState, createRoom, addItem, addOpening } from '../js/model.js';
 import { evaluate, commit } from '../js/codes.js';
 import { ComplianceOverlayScene } from '../js/complianceOverlay.js';
+import { getRoomClearSpan, interiorPolygonData, getRoomWallKeys } from '../js/geometry.js';
 import {
   getRoomClearSpan,
   polygonCentroid,
@@ -157,7 +158,7 @@ test('AC5: Spatial overlay dimension badges display true clear dimensions and ce
   assert.equal(dimLabelNodes.length, 1, 'Should generate 1 dimension label node');
 
   const dimNode = dimLabelNodes[0];
-  const expectedCentroid = polygonCentroid(room.points);
+  const expectedCentroid = interiorPolygonData(room).centroid;
 
   assert.equal(
     dimNode.bounds.x,

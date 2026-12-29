@@ -5,6 +5,7 @@
 import {
   WT,
   EPS,
+  WALLS,
   resolveWallIndex,
   getRoomWallKeys,
   getRoomPoints,
